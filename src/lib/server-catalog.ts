@@ -3,7 +3,7 @@ import { decryptConfig } from "@/lib/crypto";
 import { unstable_cache } from "next/cache";
 import { getCatalogCacheVersion, getLastUsedProvider, listServers, PUBLIC_DATA_TAG } from "@/lib/db";
 import { jumpJumpProfile } from "@/lib/jumpjump";
-import { jumpJumpEnabled, jumpJumpSnapshot, nameJumpJumpServers, isJumpJumpServer } from "@/lib/jumpjump-settings";
+import { jumpJumpEnabled, isJumpJumpServer } from "@/lib/jumpjump-settings";
 import { parseWireGuardConf } from "@/lib/profile-import";
 import type { ProtocolOptions, ServerRecord } from "@/types/server";
 import { getAccessPolicy } from "@/lib/access-policy";
@@ -1223,8 +1223,7 @@ type CatalogEntry = {
 async function buildCatalog(): Promise<{ servers: CatalogEntry[]; provider: string; generation: string }> {
   const stored = await listServers(false);
   // Premium-only servers are served through the premium lease flow, never the free catalog.
-  const includeJumpJump = await jumpJumpEnabled();
-  const servers = stored.filter(server => server.isEnabled && !server.isPremium && (includeJumpJump || !server.protocol.startsWith("jumpjump:")));
+  const servers = stored.filter(server => server.isEnabled && !server.isPremium && !isJumpJumpServer(server));
   const catalogServers: CatalogEntry[] = [];
 
   for (const server of servers) {
@@ -1258,13 +1257,7 @@ async function buildCatalog(): Promise<{ servers: CatalogEntry[]; provider: stri
     }
   }
 
-  if (includeJumpJump) {
-    const snapshot = await jumpJumpSnapshot();
-    catalogServers.push(...snapshot.servers.map(entry => ({ ...entry, host: null, port: null, rawConfig: "",
-      options: { mux: false, fragment: false, sniffing: true, allowInsecure: false, extra: {} }, updatedAt: snapshot.fetchedAt! })));
-  }
-  const names = new Map(nameJumpJumpServers(catalogServers.filter(isJumpJumpServer), catalogServers.filter(server => !isJumpJumpServer(server))).map(server => [server.id, server.name]));
-  return { servers: catalogServers.map(server => ({ ...server, name: names.get(server.id) ?? server.name })), provider: getLastUsedProvider() || "supabase", generation: catalogGeneration(stored) };
+  return { servers: catalogServers, provider: getLastUsedProvider() || "supabase", generation: catalogGeneration(stored) };
 }
 
 // Shared across ALL function instances (Vercel Data Cache), so the decrypt
@@ -1281,7 +1274,7 @@ export async function compilePublicationCatalog(authorizeEmpty = false) {
   // versions consume it with no premium logic and would expose them for free.
   const source = await listServers(true, true);
   const includeJumpJump = await jumpJumpEnabled();
-  const servers = source.filter(server => includeJumpJump || !server.protocol.startsWith("jumpjump:")).map(server => {
+  const servers = source.filter(server => !isJumpJumpServer(server)).map(server => {
     const rawConfig = decryptConfig(server.encryptedConfig);
     return {
       id: server.id,
@@ -1295,17 +1288,10 @@ export async function compilePublicationCatalog(authorizeEmpty = false) {
       runtimeProfile: buildRuntimeProfile(server, rawConfig),
     };
   });
-  if (includeJumpJump) {
-    const snapshot = await jumpJumpSnapshot();
-    servers.push(...snapshot.servers.map(entry => ({ ...entry,
-      options: { mux: false, fragment: false, sniffing: true, allowInsecure: false, extra: {} }, notice: undefined, updatedAt: snapshot.fetchedAt! })));
-  }
-  const names = new Map(nameJumpJumpServers(servers.filter(isJumpJumpServer), servers.filter(server => !isJumpJumpServer(server))).map(server => [server.id, server.name]));
-  for (const server of servers) server.name = names.get(server.id) ?? server.name;
   if (servers.some(server => server.runtimeProfile.supported !== true)) throw new Error("Fix unsupported enabled profiles before publishing");
-  if (servers.length === 0 && !authorizeEmpty) throw new Error("Empty catalog is not authorized");
+  if (servers.length === 0 && !authorizeEmpty && !includeJumpJump) throw new Error("Empty catalog is not authorized");
   if (servers.length > 0 && authorizeEmpty) throw new Error("Cannot authorize removal while enabled servers exist");
-  return { servers, allServersRemoved: servers.length === 0 && authorizeEmpty };
+  return { servers, allServersRemoved: servers.length === 0, jumpJumpEnabled: includeJumpJump };
 }
 
 const filterByProtocol = (catalog: CatalogEntry[], requestedProtocol: string): CatalogEntry[] => {
@@ -1387,9 +1373,10 @@ export async function GET(request: NextRequest) {
     const { encryptCatalogPayload } = await import("@/lib/client-catalog");
     // Enforce the live provider switch even if another instance still has a
     // shared compiled catalog cached. Empty disable is intentional removal.
-    const visible = servers.filter(server => includeJumpJump || !isJumpJumpServer(server));
+    const visible = servers.filter(server => !isJumpJumpServer(server));
     const payload = encryptCatalogPayload({ servers: filterByProtocol(visible, requestedProtocol),
-      allServersRemoved: visible.length === 0 && (!includeJumpJump || (removalGeneration !== undefined && removalGeneration === generation)) });
+      jumpJumpEnabled: includeJumpJump,
+      allServersRemoved: visible.length === 0 && (includeJumpJump || servers.some(isJumpJumpServer) || (removalGeneration !== undefined && removalGeneration === generation)) });
 
     encryptedCache.set(requestedProtocol, { version, payload, provider, expiresAt: now + 30_000, removalGeneration, jumpJump: includeJumpJump });
     return NextResponse.json(payload, { headers: { ...CACHE_HEADERS, "x-database-provider": provider } });

@@ -44,6 +44,13 @@ test("catalog delivery provides complete server profiles for native client engin
   assert.ok(body.servers[0].runtimeProfile);
 });
 
+test("device discovery switch is inside the signed catalog and defaults closed", async () => {
+  for (const enabled of [undefined, false, true]) {
+    const response = await gateway(await request(), adapter({ publication: async () => ({ ...publication, snapshot: { ...snapshot, jumpJumpEnabled: enabled } }) }));
+    assert.equal((await signedBody(response)).jumpJumpEnabled, enabled === true);
+  }
+});
+
 test("proofs tolerate carrier IP changes but reject payload tampering, stale time, and replay", async () => {
   const req = await request();
   const body = await req.clone().text();

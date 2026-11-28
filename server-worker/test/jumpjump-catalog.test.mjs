@@ -24,22 +24,21 @@ test("disabled JumpJump is absent from publication, including manually imported 
   const result = await run(false);
   assert.deepEqual(result.servers.map(s => s.id), ["normal"]);
 });
-test("enabled JumpJump joins normal servers with automatic country naming, not provider labels", async () => {
+test("enabled JumpJump publishes only an opt-in, never centrally fetched credentials", async () => {
   const result = await run(true, [normal]);
-  assert.equal(result.servers.length, 2);
-  assert.equal(result.servers[1].name, "🇺🇸 United States 2");
-  assert.equal(result.servers[1].runtimeProfile.engine, "xray-jumpjump");
+  assert.equal(result.servers.length, 1);
+  assert.equal(result.jumpJumpEnabled, true);
 });
 test("automatic provider names are deterministic, unique and isolated from premium numbering", () => {
   const entries = [{ ...fetched, id: "b" }, { ...fetched, id: "a" }];
   assert.deepEqual(nameJumpJumpServers(entries, [normal]), nameJumpJumpServers([...entries].reverse(), [normal]));
   assert.deepEqual(nameJumpJumpServers(entries, [normal]).map(s => s.name), ["🇺🇸 United States 2", "🇺🇸 United States 3"]);
 });
-test("older manual JumpJump imports are automatically renamed alongside fetched profiles", async () => {
+test("older manual JumpJump imports are excluded even when device discovery is enabled", async () => {
   const result = await run(true, [normal, { ...imported, name: "JumpJump old provider label" }]);
   const names = result.servers.filter(isJumpJumpServer).map(server => server.name);
-  assert.equal(new Set(result.servers.map(server => server.name)).size, 3);
-  assert.ok(names.every(name => /^🇺🇸 United States [23]$/.test(name)));
+  assert.equal(result.servers.length, 1);
+  assert.deepEqual(names, []);
 });
 test("unknown locations do not collide with existing global server names", () => {
   const names = nameJumpJumpServers([{ ...fetched, country: "GLOBAL" }, { ...fetched, id: "two", country: "GLOBAL" }], [{ ...normal, name: "🌐 Global 1" }]).map(s => s.name);
@@ -47,7 +46,10 @@ test("unknown locations do not collide with existing global server names", () =>
 });
 test("disabling the only provider still requires explicit empty publication authorization", async () => {
   await assert.rejects(run(false, [imported]), /Empty catalog/);
-  assert.deepEqual(await run(false, [imported], [], true), { servers: [], allServersRemoved: true });
+  assert.deepEqual(await run(false, [imported], [], true), { servers: [], allServersRemoved: true, jumpJumpEnabled: false });
+});
+test("device-only publication can opt in without normal servers", async () => {
+  assert.deepEqual(await run(true, []), { servers: [], allServersRemoved: true, jumpJumpEnabled: true });
 });
 
 const route = await readFile(new URL("../../src/app/api/admin/jumpjump/route.ts", import.meta.url), "utf8");
@@ -59,15 +61,16 @@ test("disable immediately publishes removal without compiling unrelated draft pr
   await publishChange(async () => ({ generation: 7 }), () => ({ publication: async () => ({ snapshot: { servers: [normal, fetched] }, policy }) }),
     async () => false, async () => { throw Error("Invalid unrelated draft"); }, isJumpJumpServer, nameJumpJumpServers,
     async (catalog, currentPolicy, generation) => { published = { catalog, currentPolicy, generation }; }, async () => { throw Error("Must preserve policy"); });
-  assert.deepEqual(published, { catalog: { servers: [normal], allServersRemoved: false }, currentPolicy: policy, generation: 7 });
+  assert.deepEqual(published, { catalog: { servers: [normal], allServersRemoved: false, jumpJumpEnabled: false }, currentPolicy: policy, generation: 7 });
 });
-test("enable publication preserves normal profiles and assigns provider names against published names", async () => {
+test("enable publication preserves normal profiles without reading provider snapshots or unrelated drafts", async () => {
   let published;
   await publishChange(async () => ({ generation: 8 }), () => ({ publication: async () => ({ snapshot: { servers: [normal] }, policy: {} }) }),
     async () => true, async () => ({ servers: [{ ...normal, name: "Unpublished draft" }, fetched] }), isJumpJumpServer, nameJumpJumpServers,
     async catalog => { published = catalog; }, async () => ({}));
   assert.deepEqual(published.servers[0], normal);
-  assert.equal(published.servers[1].name, "🇺🇸 United States 2");
+  assert.equal(published.servers.length, 1);
+  assert.equal(published.jumpJumpEnabled, true);
 });
 
 const legacySource = catalogSource.slice(catalogSource.indexOf("const filterByProtocol =")).replace('await import("@/lib/client-catalog")', '({ encryptCatalogPayload: value => value })');
@@ -79,7 +82,7 @@ test("legacy encrypted and stale caches cannot show JumpJump after disable", asy
   const get = legacyFactory(async () => ({ legacyEnabled: true }), async () => enabled, () => 0,
     async () => { if (failed) throw Error("Test database failure"); return { servers: [normal, fetched], provider: "test" }; },
     { json: (body, options) => ({ body, ...options }) }, () => ({}), isJumpJumpServer);
-  assert.equal((await get(request)).body.servers.length, 2);
+  assert.equal((await get(request)).body.servers.length, 1);
   enabled = false;
   failed = true;
   assert.equal((await get(request)).status, 500);
@@ -90,5 +93,10 @@ test("legacy disable of the only provider sends an explicit empty catalog", asyn
   const get = legacyFactory(async () => ({ legacyEnabled: true }), async () => false, () => 0,
     async () => ({ servers: [fetched], provider: "test" }),
     { json: body => body }, () => ({}), isJumpJumpServer);
-  assert.deepEqual(await get(request), { servers: [], allServersRemoved: true });
+  assert.deepEqual(await get(request), { servers: [], allServersRemoved: true, jumpJumpEnabled: false });
+});
+
+test("production routes never call server-side provider discovery", () => {
+  assert.doesNotMatch(route, /fetchJumpJump|jumpJumpSnapshot|saveJumpJumpSnapshot/);
+  assert.doesNotMatch(catalogSource, /jumpJumpSnapshot|nameJumpJumpServers/);
 });

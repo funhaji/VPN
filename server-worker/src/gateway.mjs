@@ -59,6 +59,7 @@ export async function gateway(request, adapter) {
     if (path === "/v2/catalog") {
       return reply(await signDocument({ version: 2, ...binding, revision: snapshot.revision, issuedAt, expiresAt: issuedAt + 300_000,
         allServersRemoved: snapshot.allServersRemoved === true,
+        jumpJumpEnabled: snapshot.jumpJumpEnabled === true,
         servers: snapshot.servers.map(catalogMetadata),
       }, adapter.signingKey, adapter.keyId));
     }
