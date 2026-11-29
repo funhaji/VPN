@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { listRoutingRules, addRoutingRules, deleteRoutingRules } from "@/lib/db";
+import { listRoutingRules, addRoutingRules, deleteRoutingRules, PUBLIC_DATA_TAG } from "@/lib/db";
 import { isAuthorized, limitRequest } from "@/lib/auth";
-import { revalidatePath } from "next/cache";
+import { revalidatePath, revalidateTag } from "next/cache";
 
 export async function GET(request: NextRequest) {
   if (!limitRequest(request)) return NextResponse.json({ error: "Too many requests" }, { status: 429 });
@@ -56,6 +56,7 @@ export async function POST(request: NextRequest) {
   let count = 0;
   if (toAdd.length > 0) {
     count = await addRoutingRules(toAdd);
+    revalidateTag(PUBLIC_DATA_TAG, { expire: 0 });
     revalidatePath("/api/client/routing");
   }
 
@@ -73,6 +74,7 @@ export async function DELETE(request: NextRequest) {
   }
 
   const deleted = await deleteRoutingRules(type || undefined);
+  revalidateTag(PUBLIC_DATA_TAG, { expire: 0 });
   revalidatePath("/api/client/routing");
   return NextResponse.json({ success: true, deleted });
 }

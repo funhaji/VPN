@@ -1,26 +1,27 @@
 import { NextResponse } from "next/server";
-import { getCachedRoutingRules, publicCacheHeaders } from "@/lib/public-cache";
+import { getCachedRoutingRules } from "@/lib/public-cache";
 
 export const dynamic = "force-dynamic";
 
 type RoutingPayload = { ip: string[]; domain: string[]; process: string[] };
-let memo: { data: RoutingPayload; expiresAt: number } | null = null;
+let lastGood: RoutingPayload | null = null;
+
+const ROUTING_HEADERS: Record<string, string> = {
+  "Cache-Control": "public, max-age=0, s-maxage=15, stale-while-revalidate=30",
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+};
 
 export async function GET() {
-  const now = Date.now();
-  if (memo && memo.expiresAt > now) {
-    return NextResponse.json(memo.data, { headers: publicCacheHeaders(600, 60) });
-  }
-
   try {
     const data: RoutingPayload = { ip: [], domain: [], process: [] };
     for (const r of await getCachedRoutingRules()) {
       if (r.type === "ip" || r.type === "domain" || r.type === "process") data[r.type].push(r.value);
     }
-    memo = { data, expiresAt: now + 5 * 60_000 };
-    return NextResponse.json(data, { headers: publicCacheHeaders(600, 60) });
+    lastGood = data;
+    return NextResponse.json(data, { headers: ROUTING_HEADERS });
   } catch {
-    if (memo) return NextResponse.json(memo.data, { headers: publicCacheHeaders(60) });
+    if (lastGood) return NextResponse.json(lastGood, { headers: ROUTING_HEADERS });
     return NextResponse.json({ ip: [], domain: [], process: [] }, { headers: { "Access-Control-Allow-Origin": "*" } });
   }
 }

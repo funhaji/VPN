@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { deleteRoutingRule } from "@/lib/db";
+import { deleteRoutingRule, PUBLIC_DATA_TAG } from "@/lib/db";
 import { isAuthorized, limitRequest } from "@/lib/auth";
-import { revalidatePath } from "next/cache";
+import { revalidatePath, revalidateTag } from "next/cache";
 
 export async function DELETE(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   if (!limitRequest(request)) return NextResponse.json({ error: "Too many requests" }, { status: 429 });
@@ -13,6 +13,7 @@ export async function DELETE(request: NextRequest, { params }: { params: Promise
   }
 
   await deleteRoutingRule(id);
+  revalidateTag(PUBLIC_DATA_TAG, { expire: 0 });
   revalidatePath("/api/client/routing");
 
   return NextResponse.json({ success: true });
