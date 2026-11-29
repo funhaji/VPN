@@ -871,6 +871,7 @@ export function AdminDashboard() {
   const [selectedServerIds, setSelectedServerIds] = useState<Set<string>>(new Set());
   const [adminCategories, setAdminCategories] = useState<Record<string, string>>({});
   const [categoryFilter, setCategoryFilter] = useState("all");
+  const [premiumOnly, setPremiumOnly] = useState(false);
   const [categoryDraft, setCategoryDraft] = useState("");
   const [selectedOnly, setSelectedOnly] = useState(false);
   const lastSelectionRef = useRef<string | null>(null);
@@ -1260,6 +1261,7 @@ export function AdminDashboard() {
   const filteredServers = useMemo(() => {
     const query = serverSearch.trim().toLowerCase();
     const scoped = servers.filter(server =>
+      (!premiumOnly || server.isPremium) &&
       (!selectedOnly || selectedServerIds.has(server.id)) &&
       (categoryFilter === "all" || (adminCategories[server.id] || "") === categoryFilter));
     const searched = query
@@ -1290,7 +1292,7 @@ export function AdminDashboard() {
       if (protocolFilter === "http") return p === "http";
       return true;
     });
-  }, [servers, protocolFilter, serverSearch, adminCategories, categoryFilter, selectedOnly, selectedServerIds]);
+  }, [servers, protocolFilter, serverSearch, adminCategories, categoryFilter, selectedOnly, selectedServerIds, premiumOnly]);
 
   const PAGE_SIZE = 15;
   const totalFilteredPages = Math.max(1, Math.ceil(filteredServers.length / PAGE_SIZE));
@@ -4101,6 +4103,7 @@ or
 
               {/* Protocol Filter Tabs */}
               <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
+                <button type="button" aria-pressed={premiumOnly} onClick={() => { setPremiumOnly(value => !value); setServersPage(0); }} className={`rounded-lg border px-3 py-2 ${premiumOnly ? "border-amber-400/50 bg-amber-400/15 text-amber-200" : "border-white/15 text-zinc-300"}`}>★ Premium</button>
                 <select aria-label="Admin category filter" value={categoryFilter} onChange={event => { setCategoryFilter(event.target.value); setServersPage(0); }} className="rounded-lg bg-zinc-900 p-2">
                   <option value="all">All admin categories</option><option value="">Uncategorized</option>
                   {[...new Set(Object.values(adminCategories).filter(Boolean))].sort().map(category => <option key={category} value={category}>{category}</option>)}

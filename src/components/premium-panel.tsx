@@ -9,7 +9,9 @@ type BlockedDevice = { device_hash: string; device_id: string | null; platform: 
 type EnrolledDevice = { device_hash: string; device_id: string | null; platform: string | null; blocked_at: string | null; trial_claimed_at: string | null; active_reference: string | null; linked_trial: boolean };
 type DeviceBinding = { subscription_id: string; device_hash: string; device_id: string | null; platform: string; blocked_at: string | null; redeemed_at: string };
 export function PremiumPanel() {
-  const [data, setData] = useState<{ subscriptions: Subscription[]; servers: Server[]; logs: Log[]; devices: BlockedDevice[]; enrolledDevices: EnrolledDevice[]; bindings: DeviceBinding[] }>();
+  const [data, setData] = useState<{ subscriptions: Subscription[]; servers: Server[]; logs: Log[]; devices: BlockedDevice[]; enrolledDevices: EnrolledDevice[]; bindings: DeviceBinding[]; trialsEnabled: boolean }>();
+  const [section, setSection] = useState<"subscriptions" | "servers" | "security">("subscriptions");
+  const [subscriptionFilter, setSubscriptionFilter] = useState("all");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -22,7 +24,6 @@ export function PremiumPanel() {
   const [plan, setPlan] = useState("custom");
   type Plan = { label: string; days: number; devices: number; gb: number };
   const plans: Plan[] = [
-    { label: "Trial · 3 days · 1 device · 5 GiB", days: 3, devices: 1, gb: 5 },
     { label: "Monthly · 30 days · 2 devices · 50 GiB", days: 30, devices: 2, gb: 50 },
     { label: "Quarterly · 90 days · 3 devices · 150 GiB", days: 90, devices: 3, gb: 150 },
   ];
@@ -55,6 +56,7 @@ export function PremiumPanel() {
       if (!response.ok) throw new Error(result.error);
       if (result.key) setIssued(result.key);
       if ("action" in payload && payload.action === "server") { setConfig(""); setName(""); }
+      if ("action" in payload && payload.action === "delete-subscription") { setEditingId(""); setIssued(""); }
       setNotice("Changes saved successfully.");
       await load();
     } catch (e) { setError(e instanceof Error ? e.message : "Operation failed"); }
@@ -72,15 +74,16 @@ export function PremiumPanel() {
     const expiry = sub.expires_at ? new Date(sub.expires_at) : null;
     setEditExpiry(expiry ? new Date(expiry.getTime() - expiry.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : "");
   };
-  const visibleSubscriptions = data?.subscriptions.filter(sub => `${sub.reference} ${sub.kind}`.toLowerCase().includes(search.toLowerCase().trim()));
+  const visibleSubscriptions = data?.subscriptions.filter(sub => (subscriptionFilter === "all" || sub.kind === subscriptionFilter) && `${sub.reference} ${sub.kind}`.toLowerCase().includes(search.toLowerCase().trim()));
   return <section className="space-y-5 min-w-0">
-    <header className="flex flex-wrap items-center justify-between gap-4"><div><h2 className="text-xl font-semibold">Premium control</h2><p className="text-sm text-slate-400">Keys, private servers and security events. Quotas are shared across the key’s devices.</p></div><button className={secondary} disabled={loading || busy} onClick={() => void load()}>{loading ? "Refreshing…" : "Refresh"}</button></header>
+    <header className="flex flex-wrap items-center justify-between gap-4"><div><h2 className="text-xl font-semibold">Premium</h2><p className="text-sm text-slate-400">Manage subscriptions and trial activation.</p></div><button className={secondary} disabled={loading || busy} onClick={() => void load()}>{loading ? "Refreshing…" : "Refresh"}</button></header>
     {notice && <p role="status" className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-3 text-sm text-emerald-200">{notice}</p>}
     {data && <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{[["Subscriptions", data.subscriptions.length], ["Revoked", data.subscriptions.filter(sub => sub.revoked_at).length], ["Enabled servers", data.servers.filter(server => server.enabled).length], ["Blocked devices", data.devices.length]].map(([label, count]) => <div key={label} className={card}><p className="text-xs font-medium uppercase tracking-wider text-slate-400">{label}</p><p className="text-2xl font-semibold text-slate-100">{count}</p></div>)}</div>}
     {error && <p role="alert" className="text-rose-300">{error}</p>}
-    <p className="rounded-xl border border-amber-400/30 p-3 text-amber-200">Imported provider configs are delivered only to active subscribers. No node controller is required. Updated Android apps deduct app-reported traffic; authoritative billing requires provider integration. Revoking an app subscription cannot disable copied provider credentials.</p>
+    <nav aria-label="Premium sections" className="flex flex-wrap gap-2">{(["subscriptions", "servers", "security"] as const).map(tab => <button key={tab} className={section === tab ? primary : secondary} aria-pressed={section === tab} onClick={() => setSection(tab)}>{tab === "subscriptions" ? "Subscriptions" : tab === "servers" ? `Servers (${data?.servers.length ?? 0})` : "Devices & audit"}</button>)}</nav>
+    {section === "subscriptions" && <div className={`${card} flex flex-wrap items-center justify-between gap-3`}><div><h3 className="font-semibold">Trial activation <span className={data?.trialsEnabled ? "text-emerald-300" : "text-amber-200"}>{data ? data.trialsEnabled ? "· Enabled" : "· Paused" : ""}</span></h3><p className="mt-1 text-sm text-slate-400">Pause new trials without affecting existing trials or paid subscriptions.</p></div><button className={data?.trialsEnabled ? danger : primary} disabled={!data || busy || loading} onClick={() => void action({ action: "trial-settings", enabled: !data?.trialsEnabled })}>{data?.trialsEnabled ? "Pause trials" : "Enable trials"}</button></div>}
     {issued && <div className="rounded-xl border border-emerald-400/30 bg-emerald-400/5 p-4"><strong>Save this key now — shown only once</strong><p className="break-all font-mono my-3 select-all">{issued}</p><div className="flex flex-wrap gap-2"><button className={primary} onClick={() => { void navigator.clipboard.writeText(issued).then(() => setNotice("Key copied."), () => setError("Clipboard unavailable. Select and copy the key manually.")); }}>Copy key</button><button className={secondary} onClick={() => setIssued("")}>Dismiss key</button></div></div>}
-    <form className="rounded-2xl border border-white/10 p-4 space-y-3" onSubmit={e => { e.preventDefault(); void action({ action: "issue", days, devices, bytes: Math.round(gb * 1073741824) }); }}>
+    {section === "subscriptions" && <details className={card}><summary className="cursor-pointer font-semibold">Create subscription key</summary><form className="space-y-3" onSubmit={e => { e.preventDefault(); void action({ action: "issue", days, devices, bytes: Math.round(gb * 1073741824) }); }}>
       <h3 className="font-semibold">Create subscription key</h3>
       <div className="flex flex-wrap gap-2">
         {plans.map(p => (
@@ -99,15 +102,16 @@ export function PremiumPanel() {
         <label>Device slots<input className={input} type="number" min="1" max="100" required value={devices} onChange={e => setDevices(Number(e.target.value))} /></label>
         <label>Total traffic (GiB)<input className={input} type="number" min="0.01" step="0.01" required value={gb} onChange={e => setGb(Number(e.target.value))} /></label>
       </div><p className="text-xs text-slate-400">The clock starts on first redemption. Redeemed device slots cannot be reset by logging out.</p><button disabled={busy} className={primary}>{busy ? "Saving…" : "Create key"}</button>
-    </form>
-    <form className="rounded-2xl border border-white/10 p-4 space-y-3" onSubmit={e => { e.preventDefault(); void action({ action: "server", name, country, rawConfig: config }); }}>
+    </form></details>}
+    {section === "servers" && <><p className="text-xs text-slate-400">Private configs are available only to active subscribers. Deleting or revoking an app subscription cannot invalidate provider credentials already copied outside the app.</p><details className={card}><summary className="cursor-pointer font-semibold">Add private premium server</summary><form className="space-y-3" onSubmit={e => { e.preventDefault(); void action({ action: "server", name, country, rawConfig: config }); }}>
       <h3 className="font-semibold">Add private premium server</h3><div className="grid sm:grid-cols-2 gap-3"><label>Display name<input className={input} required maxLength={70} value={name} onChange={e => setName(e.target.value)} /></label><label>Country<input className={input} required maxLength={80} value={country} onChange={e => setCountry(e.target.value)} /></label></div>
       <label className="block">Private provider config<textarea className={`${input} min-h-32 font-mono`} required value={config} onChange={e => setConfig(e.target.value)} placeholder="Imported share link or JSON profile — encrypted at rest, never published to the free catalog" /></label><button disabled={busy} className={primary}>Add premium server</button>
-    </form>
+    </form></details>
     <div className={card}><h3 className="font-semibold">Premium servers</h3>{data?.servers.map(server => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={server.id}><span className="min-w-0 break-words">{server.name} · {server.country}<small className="block text-slate-400">{server.controller_node} · {server.enabled ? "Enabled" : "Disabled"}</small></span><button className={server.enabled ? secondary : primary} disabled={busy} onClick={() => void action({ action: "toggle-server", id: server.id, enabled: !server.enabled })}>{server.enabled ? "Disable" : "Enable"}</button></div>)}{data && !data.servers.length && <p className="text-sm text-slate-400">No premium servers yet. Add one above or use Premium only in the server editor.</p>}</div>
-    <div className={card}>
+    </>}
+    {section === "subscriptions" && <div className={card}>
       <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">Subscriptions</h3><input aria-label="Search subscriptions" placeholder="Search reference or plan…" className={`${input} sm:max-w-xs`} value={search} onChange={e => setSearch(e.target.value)} /></div>
-      <p className="text-xs text-slate-400">Unrevoking removes revocation only. It does not extend expiry, reset traffic, or unblock devices.</p>
+      <div className="flex flex-wrap gap-2">{["all", "paid", "trial"].map(filter => <button key={filter} className={subscriptionFilter === filter ? primary : secondary} aria-pressed={subscriptionFilter === filter} onClick={() => setSubscriptionFilter(filter)}>{filter === "all" ? "All" : filter === "paid" ? "Paid" : "Trials"}</button>)}</div>
       {visibleSubscriptions?.map(sub => {
         const expired = Boolean(sub.expires_at && new Date(sub.expires_at).getTime() <= Date.now());
         const exhausted = Number(sub.used_bytes) >= Number(sub.traffic_limit);
@@ -115,12 +119,13 @@ export function PremiumPanel() {
         const assigned = data?.bindings.filter(binding => binding.subscription_id === sub.id) ?? [];
         return <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4" key={sub.id}>
           <div className="min-w-0 space-y-2"><div className="flex flex-wrap items-center gap-2"><strong className="break-all font-mono">{sub.reference}</strong><span className={`rounded-full border px-2.5 py-1 text-xs ${status === "Active" ? "border-emerald-400/25 bg-emerald-400/10 text-emerald-200" : "border-white/15 bg-white/5 text-slate-300"}`}>{status}</span></div><p className="text-sm text-slate-400">{sub.kind} · {sub.days} days · {sub.devices}/{sub.device_limit} devices · {(Number(sub.used_bytes) / 1073741824).toFixed(2)}/{(Number(sub.traffic_limit) / 1073741824).toFixed(2)} GiB</p><p className="text-xs text-slate-400">{sub.expires_at ? `Expires ${new Date(sub.expires_at).toLocaleString()}` : "Clock starts on first redemption"}</p></div>
-          <button className={secondary} disabled={busy} onClick={() => startEditing(sub)}>Edit</button>
+          <div className="flex flex-wrap gap-2 w-full sm:w-auto"><button className={secondary} disabled={busy} onClick={() => startEditing(sub)}>Edit</button>
           <button className={secondary} disabled={busy} onClick={() => { if (confirm(`Rotate ${sub.reference}? The old key stops working; the replacement is shown once.`)) void action({ action: "rotate-key", id: sub.id }); }}>Rotate key</button>
           <button className={sub.revoked_at ? primary : danger} disabled={busy} onClick={() => {
             const operation = sub.revoked_at ? "unrevoke" : "revoke";
             if (confirm(sub.revoked_at ? `Unrevoke ${sub.reference}? Expiry, traffic usage and device blocks will not change.` : `Revoke ${sub.reference}?`)) void action({ action: operation, id: sub.id });
           }}>{sub.revoked_at ? "Unrevoke" : "Revoke"}</button>
+          <button className={danger} disabled={busy} onClick={() => { if (confirm(`Permanently delete ${sub.reference}? This removes access, usage sessions and device links. It cannot be undone.${sub.kind === "trial" ? " Devices with no remaining trial links may claim a new trial when trials are enabled." : ""}`)) void action({ action: "delete-subscription", id: sub.id }); }}>Delete</button></div>
           {editingId === sub.id && <form className="w-full basis-full rounded-xl border border-white/10 bg-black/20 p-3 space-y-3" onSubmit={e => {
             e.preventDefault();
             const trafficLimit = Math.round(editTrafficGiB * 1073741824);
@@ -140,13 +145,15 @@ export function PremiumPanel() {
             </div>
             <div className="flex flex-wrap gap-2"><button disabled={busy} className={primary}>Save changes</button><button type="button" disabled={busy} className={secondary} onClick={() => setEditUsedGiB(0)}>Set used traffic to 0</button><button type="button" className={secondary} onClick={() => setEditingId("")}>Cancel</button></div>
           </form>}
-          {assigned.map(device => <div key={device.device_hash} className="w-full basis-full flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2 text-sm"><span className="break-all">{device.device_id || `Legacy hash: ${device.device_hash}`} Â· {device.platform}{device.blocked_at ? " Â· blocked" : ""}</span><button className={danger} disabled={busy} onClick={() => { if (confirm(`Remove ${device.device_id || "this device"} from ${sub.reference}?`)) void action({ action: "remove-device", id: sub.id, deviceHash: device.device_hash }); }}>Remove device</button></div>)}
+          {assigned.length > 0 && <details className="w-full basis-full text-sm"><summary className="cursor-pointer text-slate-400">Linked devices ({assigned.length})</summary>{assigned.map(device => <div key={device.device_hash} className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2"><span className="min-w-0 break-all">{device.device_id || `Legacy hash: ${device.device_hash}`} · {device.platform}{device.blocked_at ? " · blocked" : ""}</span><button className={danger} disabled={busy} onClick={() => { if (confirm(`Remove ${device.device_id || "this device"} from ${sub.reference}?`)) void action({ action: "remove-device", id: sub.id, deviceHash: device.device_hash }); }}>Remove device</button></div>)}</details>}
         </div>;
       })}
-      {data && !visibleSubscriptions?.length && <p className="text-sm text-slate-400">{search ? "No subscriptions match your search." : "No subscriptions yet. Create a key above."}</p>}
-    </div>
+      {data && !visibleSubscriptions?.length && <p className="text-sm text-slate-400">{search || subscriptionFilter !== "all" ? "No subscriptions match your filters." : "No subscriptions yet. Create a key above."}</p>}
+    </div>}
+    {section === "security" && <div className="space-y-4 [&>div]:max-h-[32rem] [&>div]:overflow-y-auto">
     <div className={card}><h3 className="font-semibold">Blocked devices</h3><p className="text-xs text-slate-400">Devices blocked by the protocol guard. Unblocking clears the block and restores the subscription that was revoked with it.</p>{data?.devices.length ? data.devices.map(device => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={device.device_hash}><span className="min-w-0 break-all"><strong className="font-mono text-xs">{device.device_id || `Legacy hash: ${device.device_hash}`}</strong><small className="block text-slate-400">{device.platform || "unknown platform"} · blocked {new Date(device.blocked_at).toLocaleString()}</small></span><button className={primary} disabled={busy} onClick={() => { if (confirm(`Unblock device ${device.device_id || device.device_hash.slice(0, 12)} and restore its subscription?`)) void action({ action: "unblock-device", deviceHash: device.device_hash }); }}>Unblock</button></div>) : <p className="text-sm text-slate-400">{loading ? "Loading devices…" : "No blocked devices."}</p>}</div>
     <div className="rounded-2xl border border-white/10 p-4 space-y-3"><h3 className="font-semibold">Security audit · latest 200 events</h3><p className="text-xs text-slate-400">No subscription secrets, server credentials, browsing destinations or request bodies are logged.</p>{data?.logs.map(log => <article key={log.id} className="border-t border-white/10 pt-3 break-all"><strong>{log.event}</strong><time className="block text-xs text-slate-400">{new Date(log.created_at).toLocaleString()}</time><p className="text-sm">{log.detail}</p><p className="text-xs text-slate-400">Device: {log.device_id || (log.device_hash ? `Legacy hash: ${log.device_hash}` : "—")} · Subscription: {log.subscription_id || "—"}</p></article>)}</div>
-    <div className={card}><h3 className="font-semibold">Enrolled devices and trials</h3><p className="text-xs text-slate-400">Only Remove device on every linked trial above restores trial eligibility. Expiry, logout and recovery do not remove trial links. Blocked devices and active premium plans remain ineligible.</p>{data?.enrolledDevices.map(device => <div key={device.device_hash} className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3"><span className="min-w-0 break-all"><strong className="font-mono text-xs">{device.device_id || `Legacy hash: ${device.device_hash}`}</strong><small className="block text-slate-400">{device.platform || "unknown platform"} · {device.active_reference ? `Key ${device.active_reference}` : "No active key"} · {device.linked_trial ? "Linked to a trial" : "No trial link"}{device.blocked_at ? " · blocked" : ""}</small></span></div>)}{data && !data.enrolledDevices.length && <p className="text-sm text-slate-400">No enrolled devices yet.</p>}</div>
+    <div className={card}><h3 className="font-semibold">Enrolled devices and trials</h3><p className="text-xs text-slate-400">Removing all trial links or deleting their subscriptions restores trial eligibility when trials are enabled. Device blocks and active premium plans still apply.</p>{data?.enrolledDevices.map(device => <div key={device.device_hash} className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3"><span className="min-w-0 break-all"><strong className="font-mono text-xs">{device.device_id || `Legacy hash: ${device.device_hash}`}</strong><small className="block text-slate-400">{device.platform || "unknown platform"} · {device.active_reference ? `Key ${device.active_reference}` : "No active key"} · {device.linked_trial ? "Linked to a trial" : "No trial link"}{device.blocked_at ? " · blocked" : ""}</small></span></div>)}{data && !data.enrolledDevices.length && <p className="text-sm text-slate-400">No enrolled devices yet.</p>}</div>
+    </div>}
   </section>;
 }

@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
-import { editPremiumSubscription, issuePremium, removePremiumDevice, resetDeviceTrial, rotatePremiumKey, savePremiumServer, unblockDevice } from "@/lib/premium-service";
+import { deletePremiumSubscription, editPremiumSubscription, issuePremium, removePremiumDevice, resetDeviceTrial, rotatePremiumKey, savePremiumServer, unblockDevice } from "@/lib/premium-service";
 import { PremiumError } from "@/lib/premium-proof";
 import { z } from "zod";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
@@ -45,10 +45,13 @@ export async function GET(request: NextRequest) {
           (SELECT 1 FROM premium_redemptions r WHERE r.subscription_id = d.active_subscription AND r.device_hash = d.device_hash)
         ORDER BY redeemed_at DESC LIMIT 1000`,
     ]);
-    return Response.json({ subscriptions, servers, logs, devices, enrolledDevices, bindings, credentialMode: "imported" }, { headers });
+    const [settings] = await sql`SELECT trials_enabled FROM premium_settings WHERE id = 1`;
+    return Response.json({ subscriptions, servers, logs, devices, enrolledDevices, bindings, trialsEnabled: settings?.trials_enabled !== false, credentialMode: "imported" }, { headers });
   } catch { return Response.json({ error: "Premium database unavailable. Connect the main Neon database (NEON_DATABASE_URL) in Vercel env vars, or set PREMIUM_DATABASE_URL." }, { status: 503, headers }); }
 }
 const schema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("trial-settings"), enabled: z.boolean() }),
+  z.object({ action: z.literal("delete-subscription"), id: z.string().uuid() }),
   z.object({ action: z.literal("issue"), days: z.number().int().min(1).max(3650), devices: z.number().int().min(1).max(100), bytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }),
   z.object({ action: z.literal("server"), name: z.string().trim().min(1).max(70), country: z.string().trim().min(1).max(80), node: z.string().regex(/^[\w.-]{1,128}$/).default("imported"), rawConfig: z.string().min(2).max(262144) }),
   z.object({ action: z.literal("revoke"), id: z.string().uuid() }),
@@ -67,6 +70,12 @@ export async function POST(request: NextRequest) {
     if (!data.success) return Response.json({ error: "Invalid premium input" }, { status: 400, headers });
     await ensurePremiumSchema();
     const input = data.data;
+    if (input.action === "delete-subscription") return Response.json(await deletePremiumSubscription(input.id), { headers });
+    if (input.action === "trial-settings") await premiumDb().begin(async tx => {
+      await tx`UPDATE premium_settings SET trials_enabled = ${input.enabled} WHERE id = 1`;
+      await tx`INSERT INTO premium_security_logs(event, detail)
+        VALUES('admin_trial_settings', ${input.enabled ? "Trial activation enabled" : "Trial activation paused; existing subscriptions unchanged"})`;
+    });
     if (input.action === "issue") return Response.json(await issuePremium(input.days, input.devices, input.bytes), { headers });
     if (input.action === "unblock-device") return Response.json(await unblockDevice(input.deviceHash), { headers });
     if (input.action === "edit-key") return Response.json(await editPremiumSubscription(input), { headers });

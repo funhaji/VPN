@@ -17,6 +17,9 @@ export function premiumDb() {
 export async function ensurePremiumSchema() {
   const sql = premiumDb();
   ready ??= (async () => {
+    await sql`CREATE TABLE IF NOT EXISTS premium_settings (
+      id INT PRIMARY KEY CHECK (id = 1), trials_enabled BOOLEAN NOT NULL DEFAULT TRUE)`;
+    await sql`INSERT INTO premium_settings(id) VALUES(1) ON CONFLICT (id) DO NOTHING`;
     await sql`CREATE TABLE IF NOT EXISTS premium_subscriptions (
       id UUID PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL, reference TEXT UNIQUE NOT NULL,
       kind TEXT NOT NULL CHECK (kind IN ('paid','trial')), days INT NOT NULL CHECK(days > 0),

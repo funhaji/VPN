@@ -22,9 +22,10 @@ export async function premiumAccount(deviceHash: string) {
   const expiresAtMs = sub?.expires_at ? new Date(sub.expires_at).getTime() : 0;
   const active = Boolean(sub && !device.blocked_at && !sub.revoked_at && expiresAtMs > serverNow && BigInt(sub.used_bytes) < BigInt(sub.traffic_limit));
   const visible = active ? sub : null;
+  const [settings] = await sql`SELECT trials_enabled FROM premium_settings WHERE id = 1`;
   return {
     active, remainingMs: active ? Math.max(0, expiresAtMs - serverNow) : 0,
-    trialAvailable: !device?.blocked_at && !active && !linkedTrial, blocked: Boolean(device?.blocked_at),
+    trialAvailable: settings?.trials_enabled === true && !device?.blocked_at && !active && !linkedTrial, blocked: Boolean(device?.blocked_at),
     revoked: Boolean(sub?.revoked_at),
     exhausted: Boolean(sub && BigInt(sub.used_bytes) >= BigInt(sub.traffic_limit)),
     reference: visible?.reference ?? null, kind: visible?.kind ?? null, totalDays: visible?.days ?? 0,
@@ -92,6 +93,8 @@ export async function redeemPremium(deviceHash: string, key: string, trial: bool
     }
     let sub;
     if (trial) {
+      const [settings] = await tx`SELECT trials_enabled FROM premium_settings WHERE id = 1 FOR SHARE`;
+      if (!settings?.trials_enabled) throw new PremiumError("Trial activation is temporarily disabled", 403);
       // The device row lock serializes concurrent claims and admin removals.
       // Do not filter by expiry: a device linked to any trial cannot claim again.
       const [linkedTrial] = await tx`SELECT s.id FROM premium_subscriptions s WHERE s.kind = 'trial'
@@ -120,6 +123,27 @@ export async function redeemPremium(deviceHash: string, key: string, trial: bool
     await tx`INSERT INTO premium_security_logs(device_hash, subscription_id, event, detail) VALUES(${deviceHash}, ${sub.id}, ${trial ? "trial_activated" : "key_redeemed"}, 'Entitlement activated; no key or configuration recorded')`;
   });
   return premiumAccount(deviceHash);
+}
+
+// Explicit admin deletion removes entitlement and recovery links, not device blocks
+// or the security audit. Deleting a trial restores eligibility if no other trial remains.
+export async function deletePremiumSubscription(id: string) {
+  return premiumDb().begin(async tx => {
+    // Match usage accounting's session -> device -> subscription lock order.
+    await tx`SELECT id FROM premium_usage_sessions WHERE subscription_id = ${id} ORDER BY id FOR UPDATE`;
+    await tx`SELECT device_hash FROM premium_devices WHERE active_subscription = ${id}
+      OR device_hash IN (SELECT device_hash FROM premium_redemptions WHERE subscription_id = ${id})
+      ORDER BY device_hash FOR UPDATE`;
+    const [sub] = await tx`SELECT id, reference, kind FROM premium_subscriptions WHERE id = ${id} FOR UPDATE`;
+    if (!sub) throw new PremiumError("Subscription not found", 404);
+    await tx`UPDATE premium_devices SET active_subscription = NULL WHERE active_subscription = ${id}`;
+    await tx`DELETE FROM premium_usage_sessions WHERE subscription_id = ${id}`;
+    await tx`DELETE FROM premium_redemptions WHERE subscription_id = ${id}`;
+    await tx`DELETE FROM premium_subscriptions WHERE id = ${id}`;
+    await tx`INSERT INTO premium_security_logs(subscription_id, event, detail)
+      VALUES(${id}, 'admin_deleted', ${`Deleted ${sub.kind} subscription ${sub.reference}; entitlement and device links removed`})`;
+    return { ok: true };
+  });
 }
 
 // Recovery: a reinstalled or logged-out device keeps its device ID, so re-bind the most
@@ -249,7 +273,7 @@ export async function reportPremiumUsage(deviceHash: string, sessionId: string, 
   const account = await premiumAccount(deviceHash);
   const [binding] = await sql`SELECT active_subscription FROM premium_devices WHERE device_hash = ${deviceHash} AND blocked_at IS NULL`;
   const [session] = await sql`SELECT subscription_id, server_id FROM premium_usage_sessions WHERE id = ${sessionId} AND device_hash = ${deviceHash}`;
-  const [server] = await sql`SELECT id FROM premium_servers WHERE id = ${session.server_id} AND enabled = TRUE`;
+  const [server] = session ? await sql`SELECT id FROM premium_servers WHERE id = ${session.server_id} AND enabled = TRUE` : [];
   const active = sessionActive && account.active && binding?.active_subscription === session?.subscription_id && Boolean(server);
   return { account, expiresAt: active ? new Date(Math.min(Date.now() + 20 * 60_000, new Date(account.expiresAt).getTime())).toISOString() : null,
     subscriptionExpiresAt: active ? account.expiresAt : null,

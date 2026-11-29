@@ -62,7 +62,7 @@ test("revoked subscriptions report Free state without stale quotas, slots or ref
     revoked_at: new Date(), traffic_limit: "10000", used_bytes: "1234", device_limit: 2, devices: 1 };
   const snapshot = async () => {
     let calls = 0;
-    return accountFor(() => async () => ++calls === 1 ? [{ active_subscription: "sub", trial_claimed_at: new Date() }] : [sub], "device");
+    return accountFor(() => async (parts) => parts.join("").includes("premium_settings") ? [{ trials_enabled: true }] : ++calls === 1 ? [{ active_subscription: "sub", trial_claimed_at: new Date() }] : [sub], "device");
   };
   const revoked = await snapshot();
   assert.equal(revoked.active, false);

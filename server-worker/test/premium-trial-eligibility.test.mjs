@@ -19,7 +19,7 @@ class PremiumError extends Error {
 const load = new Function("premiumDb", "PremiumError", "randomUUID", "randomBytes", "digest",
   `${stripTypeScriptTypes(functions)}\nreturn { ${names.join(", ")} };`);
 
-function harness({ linked = false, pointer = linked, blocked = false, stamp = true, kind = "trial", expired = false, revoked = false, exhausted = false } = {}) {
+function harness({ linked = false, pointer = linked, blocked = false, stamp = true, kind = "trial", expired = false, revoked = false, exhausted = false, trialsEnabled = true } = {}) {
   const device = { active_subscription: pointer ? "old" : null, blocked_at: blocked ? new Date() : null,
     trial_claimed_at: stamp ? new Date() : null };
   const subscriptions = new Map([["old", { id: "old", kind, expires_at: new Date(Date.now() + (expired ? -1 : 1) * 86400000),
@@ -30,6 +30,7 @@ function harness({ linked = false, pointer = linked, blocked = false, stamp = tr
   const sql = async (strings, ...values) => {
     const query = strings.join("?").replace(/\s+/g, " ").trim();
     queries.push(query);
+    if (query.startsWith("SELECT trials_enabled FROM premium_settings")) return [{ trials_enabled: trialsEnabled }];
     if (query.startsWith("SELECT s.id FROM premium_subscriptions")) {
       assert.match(query, /s.kind = 'trial'/);
       assert.match(query, /EXISTS.*premium_redemptions.*device_hash/);
@@ -78,6 +79,27 @@ test("historical trial timestamp without any trial link does not block offering 
   assert.equal((await h.redeemPremium("device", "", true)).active, true);
   assert.equal(h.creates, 1);
   assert.equal((await h.premiumAccount("device")).trialAvailable, false);
+});
+
+test("paused trials are unavailable and rejected server-side without creating a subscription", async () => {
+  const h = harness({ trialsEnabled: false });
+  assert.equal((await h.premiumAccount("device")).trialAvailable, false);
+  await assert.rejects(h.redeemPremium("device", "", true), error => error.status === 403 && /temporarily disabled/.test(error.message));
+  assert.equal(h.creates, 0);
+  assert.ok(h.queries.some(query => /premium_settings.*FOR SHARE/.test(query)));
+});
+
+test("pausing trials does not revoke an existing active trial", async () => {
+  const h = harness({ linked: true, trialsEnabled: false });
+  assert.equal((await h.premiumAccount("device")).active, true);
+});
+
+test("paid key redemption remains available while trials are paused", async () => {
+  const h = harness({ kind: "paid", trialsEnabled: false });
+  const key = `ASTRO-${"A".repeat(48)}`;
+  h.subscriptions.get("old").key_hash = key;
+  assert.equal((await h.redeemPremium("device", key, false)).active, true);
+  assert.equal(h.creates, 0);
 });
 
 for (const state of [{}, { expired: true }, { revoked: true }, { exhausted: true }]) {
