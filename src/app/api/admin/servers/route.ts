@@ -1,14 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
-import { createServer, createServers, deleteAllServers, deleteServersByIds, getServer, listServers, renameServers, setAllServersEnabled, setServersEnabledByIds, updateServer } from "@/lib/db";
+import { createServer, createServers, deleteAllServers, deleteServersByIds, getServer, listServerNamingRows, listServers, renameServers, setAllServersEnabled, setServersEnabledByIds, updateServer } from "@/lib/db";
 import { encryptConfig, decryptConfig } from "@/lib/crypto";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 import { applyStoredCredentials } from "@/lib/credentials";
 import { detectProfileMetadata } from "@/lib/profile-import";
 import { serverInputSchema } from "@/lib/validation";
 import { normalizeLocationCode } from "@/lib/countries";
-import { createAutoNamer, namingServersForTier, planLocationRename } from "@/lib/server-naming";
+import { createAutoNamer, namingServersForTier, planLocationRename, type IdentifiedNamingServer } from "@/lib/server-naming";
 import { checkServerDuplicates } from "@/lib/duplicate-check";
 import { savePremiumServer } from "@/lib/premium-service";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
@@ -19,13 +19,19 @@ const revalidateServerCatalog = (): void => {
   revalidatePath("/api/servers");
 };
 
+async function listPremiumNamingServers(): Promise<IdentifiedNamingServer[]> {
+  try {
+    return await premiumDb()`SELECT id, name, country FROM premium_servers`;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "42P01") return [];
+    throw error;
+  }
+}
+
 async function creationNamers(needsFree: boolean, needsPremium: boolean) {
   const catalog = await listServers(false);
-  let premium: { id: string; name: string; country: string }[] = [];
-  if (needsPremium) {
-    await ensurePremiumSchema();
-    premium = await premiumDb()`SELECT id, name, country FROM premium_servers`;
-  }
+  if (needsPremium) await ensurePremiumSchema();
+  const premium = needsPremium ? await listPremiumNamingServers() : [];
   return {
     free: needsFree ? createAutoNamer(namingServersForTier(catalog, [], false)) : null,
     premium: needsPremium ? createAutoNamer(namingServersForTier(catalog, premium, true)) : null,
@@ -144,7 +150,7 @@ export async function POST(request: NextRequest) {
         };
       });
       await createServers(records);
-      const premiumWarnings: string[] = duplicates.filter(match => match.kind === "duplicate").map(match => `${match.incoming} matches ${match.existing}`);
+      const premiumWarnings: string[] = [];
       for (let i = 0; i < records.length; i += 1) {
         if (!records[i].isPremium) continue;
         try {
@@ -224,6 +230,8 @@ export async function PATCH(request: NextRequest) {
       ids?: unknown;
       username?: unknown;
       password?: unknown;
+      preview?: unknown;
+      revision?: unknown;
     };
     const action = typeof payload.action === "string" ? payload.action : "";
 
@@ -522,9 +530,32 @@ export async function PATCH(request: NextRequest) {
           return NextResponse.json({ error: "No valid server IDs provided" }, { status: 400 });
         }
       }
-      const plan = planLocationRename(await listServers(false), targetIds);
-      await renameServers(plan.changes.map((change) => ({ id: change.id, name: change.newName })));
-      if (plan.changes.length > 0) revalidateServerCatalog();
+      const catalog = await listServerNamingRows();
+      const targets = targetIds ? new Set(targetIds) : null;
+      const premiumIds = new Set(catalog.filter((server) => server.isPremium && (!targets || targets.has(server.id))).map((server) => server.id));
+      const premium = premiumIds.size ? await listPremiumNamingServers() : [];
+      const plan = planLocationRename(catalog, targets ?? undefined, premium);
+      const revision = createHash("sha256").update(JSON.stringify(plan)).digest("hex");
+      if (payload.preview === true) return NextResponse.json({ ...plan, revision });
+      if (payload.revision !== undefined && payload.revision !== revision) {
+        return NextResponse.json({ error: "The naming plan changed. Open Auto-name again to review the latest names." }, { status: 409 });
+      }
+
+      const renames = plan.changes.map((change) => ({ id: change.id, name: change.newName }));
+      const mirrorNames = new Map(premium.filter((server) => premiumIds.has(server.id)).map((server) => [server.id, server.name]));
+      const mirrorRenames = renames.filter(({ id, name }) => mirrorNames.has(id) && mirrorNames.get(id) !== name);
+
+      if (mirrorRenames.length > 0) {
+        // Write the premium copy first so a failed mirror update leaves the catalog rename retryable.
+        const sql = premiumDb();
+        await sql`
+          UPDATE premium_servers AS server SET name = incoming.name
+          FROM jsonb_to_recordset(${sql.json(mirrorRenames)}) AS incoming(id text, name text)
+          WHERE server.id = incoming.id::uuid
+        `;
+      }
+      await renameServers(renames);
+      if (renames.length > 0) revalidateServerCatalog();
       return NextResponse.json({
         ok: true,
         renamed: plan.changes.length,

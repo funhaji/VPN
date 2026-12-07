@@ -13,7 +13,7 @@ import { AccessPolicyPanel } from "@/components/access-policy-panel";
 import { PremiumPanel } from "@/components/premium-panel";
 import { JumpJumpPanel } from "@/components/jumpjump-panel";
 import { COUNTRIES, flagFromCountryCode, getCountryMeta, normalizeLocationCode } from "@/lib/countries";
-import { createAutoNamer, namingServersForTier, planLocationRename, type NamingServer, type RenamePlan } from "@/lib/server-naming";
+import { createAutoNamer, namingServersForTier, type IdentifiedNamingServer, type RenamePlan } from "@/lib/server-naming";
 
 type TabId = "v2ray" | "ssh" | "openvpn" | "wireguard" | "warp" | "custom" | "bulk" | "routing" | "http" | "l2tp" | "users" | "safety" | "premium";
 type SshMode = "direct" | "http" | "ws" | "dnstt";
@@ -407,6 +407,15 @@ const describeCreatedNames = (names: string[] | undefined) => {
   return ` — ${names[0]} … ${stripLeadingCountryFlag(names[names.length - 1]).trim()}`;
 };
 
+type ServerImportResult = { count: number; names?: string[]; premiumWarnings?: string[] };
+type ServerRenamePreview = RenamePlan & { revision: string };
+
+const describeServerImport = (result: ServerImportResult, label: string, autoName: boolean) => {
+  const text = `Imported ${result.count} ${label}${result.count === 1 ? "" : "s"}${autoName ? describeCreatedNames(result.names) : ""}`;
+  const warning = result.premiumWarnings?.join("; ");
+  return warning ? { ok: false, text: `${text}. ${warning}.` } : { ok: true, text };
+};
+
 /** First value that resolves to a known location code, or "GLOBAL". */
 const firstKnownLocation = (...values: (string | null | undefined)[]) => {
   for (const value of values) {
@@ -539,7 +548,7 @@ function ServerNameField(props: {
           onClick={() => onAutoNameChange(!autoName)}
           title={
             autoNameAvailable
-              ? "Name new servers after their location, numbered after the existing servers in that country"
+              ? "Name new servers after their location, numbered after existing servers in the same country and tier"
               : "Auto naming applies to new servers only. Use “Auto-name” in the server list to rename existing ones."
           }
           className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400 transition hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
@@ -614,14 +623,17 @@ function AutoNameModal(props: {
         <div className="border-b border-zinc-900 px-6 py-5">
           <h3 id="auto-name-title" className="text-lg font-semibold text-zinc-100">Auto-name servers</h3>
           <p className="mt-1 text-xs leading-5 text-zinc-500">
-            Renames {scope} to their location. Countries with several servers get a number at the end.
+            Renames {scope} to their location. Free and Premium servers are numbered separately within each country.
           </p>
           <div className="mt-3 flex flex-wrap gap-2 text-[11px]">
             <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 font-semibold text-amber-300">{changes.length} to rename</span>
             {unchanged > 0 ? <span className="rounded-full border border-zinc-800 px-2.5 py-0.5 text-zinc-400">{unchanged} already named</span> : null}
             {skipped.length > 0 ? (
-              <span className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5 text-rose-300" title={skipped.map((item) => item.name).join("\n")}>
-                {skipped.length} skipped — unknown location
+              <span
+                className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5 text-rose-300"
+                title={skipped.map((item) => `${item.name} — ${item.reason ? "mismatched Premium location" : "unknown location"}`).join("\n")}
+              >
+                {skipped.length} skipped
               </span>
             ) : null}
           </div>
@@ -629,7 +641,7 @@ function AutoNameModal(props: {
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
           {changes.length === 0 ? (
-            <p className="py-8 text-center text-sm text-zinc-500">Nothing to rename — these servers already follow the location naming.</p>
+            <p className="py-8 text-center text-sm text-zinc-500">No names to change.</p>
           ) : (
             <ul className="space-y-1.5">
               {changes.map((item) => (
@@ -641,9 +653,14 @@ function AutoNameModal(props: {
               ))}
             </ul>
           )}
-          {skipped.length > 0 ? (
+          {skipped.some((item) => !item.reason) ? (
             <p className="mt-4 text-[11px] leading-5 text-zinc-500">
-              Skipped servers have no country set and none could be detected from their name. Set a country on them to include them.
+              Set a country on servers with an unknown location to include them.
+            </p>
+          ) : null}
+          {skipped.some((item) => item.reason === "premium-location-mismatch") ? (
+            <p className="mt-4 text-[11px] leading-5 text-zinc-500">
+              Re-save servers with a mismatched Premium location to sync their country before renaming.
             </p>
           ) : null}
         </div>
@@ -850,7 +867,7 @@ export function AdminDashboard() {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [hasPendingReorder, setHasPendingReorder] = useState(false);
   const [servers, setServers] = useState<ServerRecord[]>([]);
-  const [premiumNamingServers, setPremiumNamingServers] = useState<NamingServer[]>([]);
+  const [premiumNamingServers, setPremiumNamingServers] = useState<IdentifiedNamingServer[]>([]);
   const [stats, setStats] = useState({ total: 0, enabled: 0, locations: 0, totalLocations: 0 });
   const [userAnalytics, setUserAnalytics] = useState<{
     platforms: Record<string, {
@@ -899,7 +916,7 @@ export function AdminDashboard() {
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [bulkReplaceOpen, setBulkReplaceOpen] = useState(false);
   const [autoName, setAutoNameState] = useState(false);
-  const [renamePlan, setRenamePlan] = useState<{ ids: string[] | null; plan: RenamePlan } | null>(null);
+  const [renamePreview, setRenamePreview] = useState<{ ids: string[] | null; plan: ServerRenamePreview } | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [dnsttDefaults, setDnsttDefaults] = useState<{ dns: string; querySize: string; mtu: string }>({
     dns: "8.8.8.8:53",
@@ -951,9 +968,26 @@ export function AdminDashboard() {
     return res.json() as Promise<T>;
   }, []);
 
+  const openAutoNamePreview = async (ids: string[] | null) => {
+    setRenameBusy(true);
+    setMsg(null);
+    try {
+      const plan = await api<ServerRenamePreview>("/api/admin/servers", {
+        method: "PATCH",
+        body: JSON.stringify({ action: "auto-name", preview: true, ...(ids ? { ids } : {}) }),
+      });
+      setRenamePreview({ ids, plan });
+    } catch (error) {
+      const reason = error instanceof Error ? `: ${error.message}` : "";
+      setMsg({ ok: false, text: `Could not preview names${reason}. Click Auto-name again to retry.` });
+    } finally {
+      setRenameBusy(false);
+    }
+  };
+
   const load = useCallback(async () => {
     setBusy(true);
-    void api<{ servers: NamingServer[] }>("/api/admin/premium")
+    void api<{ servers: IdentifiedNamingServer[] }>("/api/admin/premium")
       .then(data => setPremiumNamingServers(data.servers)).catch(() => setPremiumNamingServers([]));
     // Secondary data loads in parallel and never blocks the server list.
     void api<{ categories: Record<string, string> }>("/api/admin/categories")
@@ -1766,16 +1800,17 @@ export function AdminDashboard() {
             country: countryCode,
             rawConfig,
             isEnabled: true,
+            isPremium: form.isPremium,
             options: { mux: false, fragment: false, sniffing: false, allowInsecure: false, extra: {} },
             host: parsed.endpoint.host,
             port: parsed.endpoint.port,
           };
         });
-        const result = await api<{ names?: string[] }>("/api/admin/servers", {
+        const result = await api<ServerImportResult>("/api/admin/servers", {
           method: "POST",
           body: JSON.stringify({ servers: payloads, ...(autoNameActive ? { autoName: true } : {}) }),
         });
-        setMsg({ ok: true, text: `Imported ${payloads.length} WireGuard profile${payloads.length !== 1 ? "s" : ""}${autoNameActive ? describeCreatedNames(result.names) : ""}` });
+        setMsg(describeServerImport(result, "WireGuard profile", autoNameActive));
         setWgFiles([]);
         await load();
         return;
@@ -1829,16 +1864,17 @@ export function AdminDashboard() {
             country: countryCode,
             rawConfig,
             isEnabled: true,
+            isPremium: form.isPremium,
             options: { mux: false, fragment: false, sniffing: false, allowInsecure: false, extra: {} },
             host: detected?.host ?? "embedded-config",
             port: detected?.port ?? 1194,
           };
         });
-        const result = await api<{ names?: string[] }>("/api/admin/servers", {
+        const result = await api<ServerImportResult>("/api/admin/servers", {
           method: "POST",
           body: JSON.stringify({ servers: payloads, ...(autoNameActive ? { autoName: true } : {}) }),
         });
-        setMsg({ ok: true, text: `Imported ${payloads.length} OpenVPN profile${payloads.length !== 1 ? "s" : ""}${autoNameActive ? describeCreatedNames(result.names) : ""}` });
+        setMsg(describeServerImport(result, "OpenVPN profile", autoNameActive));
         setOvpnFiles([]);
         await load();
         return;
@@ -1852,11 +1888,11 @@ export function AdminDashboard() {
         const payloads = importableProfiles.map((entry, index) =>
           buildImportedPayload(entry, protocol, form, index),
         );
-        const result = await api<{ names?: string[] }>("/api/admin/servers", {
+        const result = await api<ServerImportResult>("/api/admin/servers", {
           method: "POST",
           body: JSON.stringify({ servers: payloads, ...(autoNameActive ? { autoName: true } : {}) }),
         });
-        setMsg({ ok: true, text: `Imported ${payloads.length} profiles${autoNameActive ? describeCreatedNames(result.names) : ""}` });
+        setMsg(describeServerImport(result, "profile", autoNameActive));
         reset(false);
         await load();
         return;
@@ -1918,8 +1954,8 @@ export function AdminDashboard() {
         setMsg({ ok: true, text: `Server updated successfully` });
         reset(false);
       } else {
-        const result = await api<{ name?: string }>("/api/admin/servers", { method: "POST", body: JSON.stringify(payload) });
-        setMsg({ ok: true, text: `${result.name ?? String(payload.name)} saved successfully` });
+        const result = await api<{ name?: string; warning?: string }>("/api/admin/servers", { method: "POST", body: JSON.stringify(payload) });
+        setMsg({ ok: !result.warning, text: result.warning ?? `${result.name ?? String(payload.name)} saved successfully` });
         reset(true);
       }
       await load();
@@ -1935,6 +1971,7 @@ export function AdminDashboard() {
     setMsg(null);
     try {
       let mapped: Array<Record<string, unknown>> = [];
+      let parsedAsJson = false;
 
       try {
         const items = JSON.parse(bulk) as Array<{
@@ -1946,6 +1983,7 @@ export function AdminDashboard() {
           config?: unknown;
           host?: unknown;
           port?: unknown;
+          isPremium?: unknown;
           options?: {
             mux?: unknown;
             fragment?: unknown;
@@ -1959,11 +1997,15 @@ export function AdminDashboard() {
           allowInsecure?: unknown;
           extra?: unknown;
         }>;
+        parsedAsJson = true;
         if (!Array.isArray(items) || items.length === 0) {
           throw new Error("Must be a non-empty array");
         }
 
         mapped = items.map((item, index) => {
+          if (item.isPremium !== undefined && typeof item.isPremium !== "boolean") {
+            throw new Error(`Server ${index + 1}: isPremium must be true or false`);
+          }
           const rawConfig = String(item.rawConfig ?? item.config ?? "").trim();
           const detected = detectProfileMetadata(
             rawConfig,
@@ -1984,6 +2026,7 @@ export function AdminDashboard() {
             country: countryCode,
             rawConfig: detected.rawConfig,
             isEnabled: true,
+            isPremium: item.isPremium ?? false,
             options: {
               mux: Boolean(item.options?.mux ?? item.mux),
               fragment: Boolean(item.options?.fragment ?? item.fragment),
@@ -1995,7 +2038,8 @@ export function AdminDashboard() {
             ...(item.port || detected.port ? { port: Number(item.port ?? detected.port) } : {}),
           };
         });
-      } catch {
+      } catch (error) {
+        if (parsedAsJson) throw error;
         const profiles = splitImportedProfiles(bulk);
         if (profiles.length === 0) {
           throw new Error("Paste a JSON array or one share link per line");
@@ -2005,11 +2049,11 @@ export function AdminDashboard() {
         );
       }
 
-      const result = await api<{ names?: string[] }>("/api/admin/servers", {
+      const result = await api<ServerImportResult>("/api/admin/servers", {
         method: "POST",
         body: JSON.stringify({ servers: mapped, ...(autoName ? { autoName: true } : {}) }),
       });
-      setMsg({ ok: true, text: `Imported ${mapped.length} servers${autoName ? describeCreatedNames(result.names) : ""}` });
+      setMsg(describeServerImport(result, "server", autoName));
       setBulk("");
       await load();
     } catch (error) {
@@ -4013,7 +4057,7 @@ or
                   >
                     {busy ? "Importing..." : "Import profiles"}
                   </button>
-                  <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-400" title="Name each imported server after its detected location, numbered after the existing servers in that country. Entries without a detectable location keep their own name.">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-zinc-400" title="Name each imported server after its detected location, numbered within its country and tier. Entries without a detectable location keep their own name.">
                     <input
                       type="checkbox"
                       checked={autoName}
@@ -4245,19 +4289,19 @@ or
                         type="button"
                         onClick={() => {
                           const ids = filteredServers.filter((server) => selectedServerIds.has(server.id)).map((server) => server.id);
-                          setRenamePlan({ ids, plan: planLocationRename(servers, ids) });
+                          void openAutoNamePreview(ids);
                         }}
-                        disabled={busy || selectedFilteredCount === 0}
-                        title="Rename the selected servers to their location (numbered when a country has several)"
+                        disabled={busy || renameBusy || selectedFilteredCount === 0}
+                        title="Rename the selected servers by location, with separate numbering for Free and Premium"
                         className="flex-shrink-0 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Auto-name ({selectedFilteredCount})
                       </button>
                       <button
                         type="button"
-                        onClick={() => setRenamePlan({ ids: null, plan: planLocationRename(servers) })}
-                        disabled={busy || servers.length === 0}
-                        title="Rename every server to its location (numbered when a country has several)"
+                        onClick={() => void openAutoNamePreview(null)}
+                        disabled={busy || renameBusy || servers.length === 0}
+                        title="Rename every server by location, with separate numbering for Free and Premium"
                         className="flex-shrink-0 rounded-xl border border-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-300/80 transition hover:bg-amber-500/10 disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Auto-name all
@@ -4678,30 +4722,31 @@ or
         onSuccess={load}
         api={api}
       />
-      {renamePlan ? (
+      {renamePreview ? (
         <AutoNameModal
-          plan={renamePlan.plan}
-          scope={renamePlan.ids ? `${renamePlan.ids.length} selected server${renamePlan.ids.length === 1 ? "" : "s"}` : `all ${servers.length} servers`}
+          plan={renamePreview.plan}
+          scope={renamePreview.ids ? `${renamePreview.ids.length} selected server${renamePreview.ids.length === 1 ? "" : "s"}` : "all catalog servers"}
           busy={renameBusy}
-          onClose={() => { if (!renameBusy) setRenamePlan(null); }}
+          onClose={() => { if (!renameBusy) setRenamePreview(null); }}
           onConfirm={async () => {
             setRenameBusy(true);
             try {
               const result = await api<{ renamed?: number; unchanged?: number; skipped?: number }>("/api/admin/servers", {
                 method: "PATCH",
-                body: JSON.stringify({ action: "auto-name", ...(renamePlan.ids ? { ids: renamePlan.ids } : {}) }),
+                body: JSON.stringify({ action: "auto-name", revision: renamePreview.plan.revision, ...(renamePreview.ids ? { ids: renamePreview.ids } : {}) }),
               });
               const renamed = result.renamed ?? 0;
               const skipped = result.skipped ?? 0;
               setMsg({
                 ok: true,
                 text: renamed > 0
-                  ? `Renamed ${renamed} server${renamed === 1 ? "" : "s"} to their location${skipped > 0 ? ` · ${skipped} skipped (unknown location)` : ""}`
+                  ? `Renamed ${renamed} server${renamed === 1 ? "" : "s"} to their location${skipped > 0 ? ` · ${skipped} skipped` : ""}`
                   : "All servers already follow the location naming",
               });
-              setRenamePlan(null);
+              setRenamePreview(null);
               await load();
             } catch (error) {
+              setRenamePreview(null);
               setMsg({ ok: false, text: error instanceof Error ? error.message : "Auto naming failed" });
             } finally {
               setRenameBusy(false);

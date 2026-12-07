@@ -250,6 +250,7 @@ const executeOnProvider = async <T = unknown>(
   provider: DbProvider,
   strings: TemplateStringsArray,
   values: unknown[],
+  initializeSchema = true,
 ): Promise<T[]> => {
   try {
     if (provider === "neon") {
@@ -286,7 +287,7 @@ const executeOnProvider = async <T = unknown>(
     return (rows as unknown as T[]) ?? [];
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if ((msg.includes("42P01") || msg.includes("does not exist")) && !schemaReady[provider]) {
+    if (initializeSchema && (msg.includes("42P01") || msg.includes("does not exist")) && !schemaReady[provider]) {
       await ensureSchemaForProvider(provider);
       return executeOnProvider<T>(provider, strings, values);
     }
@@ -303,7 +304,7 @@ export const executeSql = <T = unknown>(provider: DbProvider) => {
 let lastUsedProvider: DbProvider | null = null;
 export const getLastUsedProvider = (): DbProvider | null => lastUsedProvider;
 
-export const queryRead = async <T = unknown>(
+const createCatalogReader = (initializeSchema: boolean) => async <T = unknown>(
   strings: TemplateStringsArray,
   ...values: unknown[]
 ): Promise<T[]> => {
@@ -319,7 +320,7 @@ export const queryRead = async <T = unknown>(
   const secondary = configured.find((p) => p !== primary && isProviderHealthy(p));
 
   try {
-    const res = await executeOnProvider<T>(primary, strings, values);
+    const res = await executeOnProvider<T>(primary, strings, values, initializeSchema);
     lastUsedProvider = primary;
     return res;
   } catch (err) {
@@ -327,7 +328,7 @@ export const queryRead = async <T = unknown>(
 
     if (secondary && secondary !== primary) {
       try {
-        const res = await executeOnProvider<T>(secondary, strings, values);
+        const res = await executeOnProvider<T>(secondary, strings, values, initializeSchema);
         lastUsedProvider = secondary;
         return res;
       } catch (secErr) {
@@ -338,6 +339,9 @@ export const queryRead = async <T = unknown>(
     throw err;
   }
 };
+
+export const queryRead = createCatalogReader(true);
+const readExistingCatalog = createCatalogReader(false);
 
 // Workload split, not round-robin replication: high-volume Active Users traffic
 // belongs to Supabase; premium security remains on its existing single authority
@@ -603,6 +607,14 @@ export const listServers = async (enabledOnly: boolean, freeOnly = false): Promi
     `) as DatabaseServer[];
   const mapped = rows.map((row) => mapServer(row));
   return freeOnly ? mapped.filter((server) => !server.isPremium) : mapped;
+};
+
+export const listServerNamingRows = async () => {
+  // Older catalogs may omit is_premium; those rows are Free.
+  const rows = await readExistingCatalog<Pick<DatabaseServer, "id" | "name" | "country" | "is_premium">>`
+    SELECT * FROM vpn_servers ORDER BY sort_order ASC, created_at DESC, id ASC
+  `;
+  return rows.map(({ id, name, country, is_premium }) => ({ id, name, country, isPremium: Boolean(is_premium) }));
 };
 
 export type LocationStatItem = {

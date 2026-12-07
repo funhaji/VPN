@@ -4,18 +4,32 @@ import { getCountryMeta, normalizeLocationCode } from "@/lib/countries";
  * Location-based server naming.
  *
  * Names look like "🇩🇪 Germany", "🇩🇪 Germany 2", "🇩🇪 Germany 3", ...
- * Numbering is per country (across all protocols) so every auto-generated
- * name is unique. This module is pure and shared by the admin UI (previews)
- * and the API (authoritative assignment).
+ * Numbering is per country within each tier, across all protocols. This
+ * module is shared by the admin UI (previews) and the API (assignment).
  */
 
 export type NamingServer = {
   id?: string;
   name: string;
   country: string;
+  alternateName?: string;
 };
 
-/** Premium rows can also be mirrored in the main catalog; count each ID once. */
+export type IdentifiedNamingServer = NamingServer & { id: string };
+
+const storedNames = (server: NamingServer) =>
+  server.alternateName === undefined ? [server.name] : [server.name, server.alternateName];
+
+const withPremiumMirror = <T extends NamingServer>(server: T, mirror: NamingServer) => {
+  const country = resolveServerCountry(mirror);
+  return {
+    ...server,
+    country: country === "GLOBAL" ? server.country : country,
+    alternateName: mirror.name === server.name ? undefined : mirror.name,
+  };
+};
+
+/** Count each premium ID once, but reserve its names in both stores. */
 export const namingServersForTier = (
   catalog: (NamingServer & { isPremium?: boolean })[],
   premium: NamingServer[],
@@ -24,7 +38,9 @@ export const namingServersForTier = (
   if (!isPremium) return catalog.filter(server => !server.isPremium);
   const merged = new Map<string, NamingServer>();
   for (const server of [...catalog.filter(server => server.isPremium), ...premium]) {
-    merged.set(server.id ?? `${server.country}|${server.name}`, server);
+    const key = server.id ?? `${server.country}|${server.name}`;
+    const previous = merged.get(key);
+    merged.set(key, previous ? withPremiumMirror(previous, server) : server);
   }
   return [...merged.values()];
 };
@@ -67,8 +83,11 @@ const formatName = (base: { flag: string; label: string }, index: number | null)
 const parseLocationIndex = (name: string, label: string): number | null => {
   const match = stripFlag(name).match(new RegExp(`^${escapeRegExp(label)}(?:\\s*#?\\s*(\\d+))?$`, "i"));
   if (!match) return null;
-  return match[1] ? Math.max(1, Number.parseInt(match[1], 10)) : 1;
+  const index = Number(match[1] ?? 1);
+  return Number.isSafeInteger(index) ? Math.max(1, index) : null;
 };
+
+const nextLocationIndex = (index: number) => index === Number.MAX_SAFE_INTEGER ? 1 : index + 1;
 
 /**
  * Allocator for new servers. Each call to `next` returns the next free
@@ -79,7 +98,7 @@ const parseLocationIndex = (name: string, label: string): number | null => {
  * - Following ones: number = max(highest existing number, servers in country) + 1
  */
 export const createAutoNamer = (existing: NamingServer[]) => {
-  const usedNames = new Set(existing.map((server) => nameKey(server.name)));
+  const usedNames = new Set(existing.flatMap(storedNames).map(nameKey));
   const perCountry = new Map<string, { count: number; maxIndex: number }>();
 
   const stateFor = (code: string, label: string) => {
@@ -89,8 +108,10 @@ export const createAutoNamer = (existing: NamingServer[]) => {
       for (const server of existing) {
         if (resolveServerCountry(server) !== code) continue;
         state.count += 1;
-        const index = parseLocationIndex(server.name, label);
-        if (index !== null) state.maxIndex = Math.max(state.maxIndex, index);
+        for (const name of storedNames(server)) {
+          const index = parseLocationIndex(name, label);
+          if (index !== null) state.maxIndex = Math.max(state.maxIndex, index);
+        }
       }
       perCountry.set(code, state);
     }
@@ -105,10 +126,10 @@ export const createAutoNamer = (existing: NamingServer[]) => {
       if (!base) return null;
       const state = stateFor(code, base.label);
 
-      let index: number | null = state.count === 0 && state.maxIndex === 0 ? null : Math.max(state.count, state.maxIndex) + 1;
+      let index: number | null = state.count === 0 && state.maxIndex === 0 ? null : nextLocationIndex(Math.max(state.count, state.maxIndex));
       let name = formatName(base, index);
       while (usedNames.has(nameKey(name))) {
-        index = (index ?? 1) + 1;
+        index = nextLocationIndex(index ?? 1);
         name = formatName(base, index);
       }
 
@@ -142,33 +163,23 @@ export type RenamePlanItem = {
 export type RenamePlan = {
   changes: RenamePlanItem[];
   unchanged: number;
-  /** Targeted servers without a resolvable country (left untouched). */
-  skipped: { id: string; name: string }[];
+  skipped: { id: string; name: string; reason?: "premium-location-mismatch" }[];
 };
 
-/**
- * Plan a bulk rename of servers to their location.
- *
- * `servers` must be the full list in display order (used to number servers
- * consistently). `targetIds` limits which servers get renamed; when omitted,
- * every server is renamed.
- *
- * Within a country: a lone server gets the bare name ("🇩🇪 Germany"), several
- * servers get "🇩🇪 Germany 1", "🇩🇪 Germany 2", ... in display order. When only
- * part of a country is targeted, numbers already used by untouched servers are
- * skipped so names never collide.
- */
-export const planLocationRename = <T extends NamingServer & { id: string }>(
-  servers: T[],
-  targetIds?: Iterable<string>,
+const planTierLocationRename = (
+  servers: IdentifiedNamingServer[],
+  targets: ReadonlySet<string> | null,
 ): RenamePlan => {
-  const targets = targetIds ? new Set(targetIds) : null;
   const isTarget = (id: string) => !targets || targets.has(id);
 
-  const groups = new Map<string, T[]>();
+  const groups = new Map<string, IdentifiedNamingServer[]>();
   const skipped: RenamePlan["skipped"] = [];
+  const reservedNames = new Set<string>();
   for (const server of servers) {
     const code = resolveServerCountry(server);
+    if (!isTarget(server.id) || code === "GLOBAL") {
+      for (const name of storedNames(server)) reservedNames.add(nameKey(name));
+    }
     if (code === "GLOBAL") {
       if (isTarget(server.id)) skipped.push({ id: server.id, name: server.name });
       continue;
@@ -177,9 +188,6 @@ export const planLocationRename = <T extends NamingServer & { id: string }>(
     if (group) group.push(server);
     else groups.set(code, [server]);
   }
-
-  // Names held by servers we are not touching must stay unique.
-  const reservedNames = new Set(servers.filter((server) => !isTarget(server.id)).map((server) => nameKey(server.name)));
 
   const changes: RenamePlanItem[] = [];
   let unchanged = 0;
@@ -206,8 +214,10 @@ export const planLocationRename = <T extends NamingServer & { id: string }>(
       const usedIndexes = new Set<number>();
       for (const server of group) {
         if (isTarget(server.id)) continue;
-        const parsed = parseLocationIndex(server.name, base.label);
-        if (parsed !== null) usedIndexes.add(parsed);
+        for (const name of storedNames(server)) {
+          const parsed = parseLocationIndex(name, base.label);
+          if (parsed !== null) usedIndexes.add(parsed);
+        }
       }
       let index = 1;
       for (let i = 0; i < targeted.length; i += 1) {
@@ -219,13 +229,51 @@ export const planLocationRename = <T extends NamingServer & { id: string }>(
 
     targeted.forEach((server, i) => {
       const newName = assigned[i];
-      if (newName === server.name) {
+      const oldName = newName === server.name ? server.alternateName ?? server.name : server.name;
+      if (newName === oldName) {
         unchanged += 1;
       } else {
-        changes.push({ id: server.id, country: code, oldName: server.name, newName });
+        changes.push({ id: server.id, country: code, oldName, newName });
       }
     });
   }
 
   return { changes, unchanged, skipped };
+};
+
+/** Plan renames in catalog order, with separate country numbering for each tier. */
+export const planLocationRename = (
+  servers: (IdentifiedNamingServer & { isPremium?: boolean })[],
+  targetIds?: Iterable<string>,
+  premiumServers: IdentifiedNamingServer[] = [],
+): RenamePlan => {
+  const targets = targetIds ? new Set(targetIds) : null;
+  const freePlan = planTierLocationRename(servers.filter((server) => !server.isPremium), targets);
+
+  const privateServers = new Map(premiumServers.map((server) => [server.id, server]));
+  const premiumTargets = new Set<string>();
+  const conflicts: RenamePlan["skipped"] = [];
+  const premiumCatalog = servers.filter((server) => server.isPremium).map((server) => {
+    const mirror = privateServers.get(server.id);
+    const merged = mirror ? withPremiumMirror(server, mirror) : server;
+    privateServers.delete(server.id);
+
+    if (!targets || targets.has(server.id)) {
+      const country = resolveServerCountry(server);
+      if (country !== "GLOBAL" && country !== resolveServerCountry(merged)) {
+        conflicts.push({ id: server.id, name: server.name, reason: "premium-location-mismatch" });
+      } else {
+        premiumTargets.add(server.id);
+      }
+    }
+    return merged;
+  });
+  // Premium-only entries reserve names but are outside the catalog action's scope.
+  const premiumPlan = planTierLocationRename([...premiumCatalog, ...privateServers.values()], premiumTargets);
+
+  return {
+    changes: [...freePlan.changes, ...premiumPlan.changes],
+    unchanged: freePlan.unchanged + premiumPlan.unchanged,
+    skipped: [...freePlan.skipped, ...premiumPlan.skipped, ...conflicts],
+  };
 };

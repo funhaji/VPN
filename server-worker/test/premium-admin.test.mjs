@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
+import { createHash } from "node:crypto";
 
 const namingSource = (await readFile(new URL("../../src/lib/server-naming.ts", import.meta.url), "utf8"))
   .replace('import { getCountryMeta, normalizeLocationCode } from "@/lib/countries";',
-    'const normalizeLocationCode = value => value === "DE" ? "DE" : "GLOBAL"; const getCountryMeta = () => ({ flag: "🇩🇪", name: "Germany" });');
-const { namingServersForTier, createAutoNamer } = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(namingSource)).toString("base64")}`);
+    'const normalizeLocationCode = value => ["DE", "FR"].includes(value) ? value : "GLOBAL"; const getCountryMeta = code => code === "FR" ? { flag: "🇫🇷", name: "France" } : { flag: "🇩🇪", name: "Germany" };');
+const { namingServersForTier, createAutoNamer, planLocationRename } = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(namingSource)).toString("base64")}`);
 
 test("creation naming isolates tiers and includes private premium servers without double counting mirrors", () => {
   const catalog = [
@@ -26,6 +27,113 @@ test("creation naming isolates tiers and includes private premium servers withou
 
 test("premium numbering starts at one when only free servers exist", () => {
   assert.equal(createAutoNamer(namingServersForTier([{ name: "Germany 20", country: "DE" }], [], true)).next("DE"), "🇩🇪 Germany");
+});
+
+test("premium creation reserves both names of a server with a stale mirror", () => {
+  const catalog = [{ id: "paid", name: "Germany 2", country: "DE", isPremium: true }];
+  const premium = [{ id: "paid", name: "Germany", country: "DE" }];
+  const servers = namingServersForTier(catalog, premium, true);
+  assert.equal(servers.length, 1);
+  assert.equal(createAutoNamer(servers).next("DE"), "🇩🇪 Germany 3");
+});
+
+test("premium creation ignores oversized sequence numbers in stored names", () => {
+  const catalog = [{ id: "paid", name: "Germany", country: "DE", isPremium: true }];
+  const premium = [{ id: "paid", name: "Germany 9007199254740993", country: "DE" }];
+  assert.equal(createAutoNamer(namingServersForTier(catalog, premium, true)).next("DE"), "🇩🇪 Germany 2");
+});
+
+test("auto-name all numbers each tier independently and catches a stale premium mirror name", () => {
+  const catalog = [
+    { id: "free-1", name: "Free profile A", country: "DE" },
+    { id: "paid", name: "🇩🇪 Germany", country: "DE", isPremium: true },
+    { id: "free-2", name: "Free profile B", country: "DE" },
+  ];
+  const premium = [{ id: "paid", name: "Germany 9", country: "DE" }];
+  const { changes } = planLocationRename(catalog, undefined, premium);
+  assert.deepEqual(changes.map(({ id, oldName, newName }) => [id, oldName, newName]), [
+    ["free-1", "Free profile A", "🇩🇪 Germany 1"],
+    ["free-2", "Free profile B", "🇩🇪 Germany 2"],
+    ["paid", "Germany 9", "🇩🇪 Germany"],
+  ]);
+});
+
+test("selected auto-name reserves names only in the server's own tier", () => {
+  const catalog = [
+    { id: "free", name: "Germany 4", country: "DE" },
+    { id: "paid-1", name: "Germany 2", country: "DE", isPremium: true },
+    { id: "paid-2", name: "Custom profile", country: "DE", isPremium: true },
+  ];
+  const premium = [
+    { id: "paid-1", name: "Germany", country: "DE" },
+    { id: "private", name: "Germany 3", country: "DE" },
+  ];
+  const { changes } = planLocationRename(catalog, ["paid-2", "private"], premium);
+  assert.deepEqual(changes.map(({ id, newName }) => [id, newName]), [["paid-2", "🇩🇪 Germany 4"]]);
+});
+
+test("auto-name leaves a mismatched premium location intact and reserves its displayed name", () => {
+  const catalog = [
+    { id: "paid-1", name: "France", country: "FR", isPremium: true },
+    { id: "paid-2", name: "Custom profile", country: "DE", isPremium: true },
+  ];
+  const premium = [{ id: "paid-1", name: "Germany", country: "DE" }];
+  const { changes, skipped } = planLocationRename(catalog, undefined, premium);
+  assert.deepEqual(changes.map(({ id, newName }) => [id, newName]), [["paid-2", "🇩🇪 Germany 2"]]);
+  assert.deepEqual(skipped, [{ id: "paid-1", name: "France", reason: "premium-location-mismatch" }]);
+  assert.equal(createAutoNamer(namingServersForTier(catalog, premium, true)).next("DE"), "🇩🇪 Germany 3");
+});
+
+const serversRoute = await readFile(new URL("../../src/app/api/admin/servers/route.ts", import.meta.url), "utf8");
+const serversPatchSource = serversRoute.slice(serversRoute.indexOf("export async function PATCH"), serversRoute.indexOf("export async function DELETE"));
+const createServersPatch = new Function(
+  "NextResponse", "limitRequest", "isAuthorized", "listServerNamingRows", "listPremiumNamingServers",
+  "planLocationRename", "premiumDb", "renameServers", "revalidateServerCatalog", "createHash",
+  stripTypeScriptTypes(serversPatchSource).replace("export async function PATCH", "return async function PATCH"),
+);
+
+test("auto-name previews without writes and applies the same plan to catalog and premium rows", async () => {
+  const freeId = "00000000-0000-0000-0000-000000000001";
+  const paidId = "00000000-0000-0000-0000-000000000002";
+  const catalog = [
+    { id: freeId, name: "Free profile", country: "DE" },
+    { id: paidId, name: "Paid profile", country: "DE", isPremium: true },
+  ];
+  const premium = [
+    { id: paidId, name: "Germany 9", country: "DE" },
+    { id: "private", name: "Germany", country: "DE" },
+  ];
+  const writes = [];
+  const sql = async (parts, parameter) => {
+    assert.match(parts.join("?"), /UPDATE premium_servers AS server SET name = incoming.name/);
+    assert.ok(Array.isArray(parameter?.json));
+    writes.push(["premium", parameter.json]);
+  };
+  sql.json = value => ({ json: value });
+  const patch = createServersPatch(Response, () => true, () => true, async () => catalog, async () => premium,
+    planLocationRename, () => sql, async renames => writes.push(["catalog", renames]), () => writes.push(["revalidate"]), createHash);
+  const request = fields => new Request("https://example.test/api/admin/servers", {
+    method: "PATCH", body: JSON.stringify({ action: "auto-name", ...fields }),
+  });
+
+  const preview = await patch(request({ preview: true }));
+  assert.equal(preview.status, 200);
+  const { changes, revision } = await preview.json();
+  assert.match(revision, /^[0-9a-f]{64}$/);
+  assert.deepEqual(changes.map(({ id, newName }) => [id, newName]), [[freeId, "🇩🇪 Germany"], [paidId, "🇩🇪 Germany 2"]]);
+  assert.deepEqual(writes, []);
+
+  catalog.push({ id: "00000000-0000-0000-0000-000000000003", name: "New profile", country: "DE" });
+  const stale = await patch(request({ revision }));
+  assert.equal(stale.status, 409);
+  assert.deepEqual(writes, []);
+  catalog.pop();
+
+  const applied = await patch(request({ revision }));
+  assert.equal(applied.status, 200);
+  assert.deepEqual(await applied.json(), { ok: true, renamed: 2, unchanged: 0, skipped: 0 });
+  const renames = changes.map(({ id, newName }) => ({ id, name: newName }));
+  assert.deepEqual(writes, [["premium", [renames[1]]], ["catalog", renames], ["revalidate"]]);
 });
 
 const route = await readFile(new URL("../../src/app/api/admin/premium/route.ts", import.meta.url), "utf8");
