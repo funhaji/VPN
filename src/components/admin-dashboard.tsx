@@ -14,6 +14,7 @@ import { PremiumPanel } from "@/components/premium-panel";
 import { JumpJumpPanel } from "@/components/jumpjump-panel";
 import { COUNTRIES, flagFromCountryCode, getCountryMeta, normalizeLocationCode } from "@/lib/countries";
 import { createAutoNamer, namingServersForTier, type IdentifiedNamingServer, type RenamePlan } from "@/lib/server-naming";
+import styles from "./admin-dashboard.module.css";
 
 type TabId = "v2ray" | "ssh" | "openvpn" | "wireguard" | "warp" | "custom" | "bulk" | "routing" | "http" | "l2tp" | "users" | "safety" | "premium";
 type SshMode = "direct" | "http" | "ws" | "dnstt";
@@ -867,6 +868,7 @@ export function AdminDashboard() {
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [hasPendingReorder, setHasPendingReorder] = useState(false);
   const [servers, setServers] = useState<ServerRecord[]>([]);
+  const loadGeneration = useRef(0);
   const [premiumNamingServers, setPremiumNamingServers] = useState<IdentifiedNamingServer[]>([]);
   const [stats, setStats] = useState({ total: 0, enabled: 0, locations: 0, totalLocations: 0 });
   const [userAnalytics, setUserAnalytics] = useState<{
@@ -889,6 +891,7 @@ export function AdminDashboard() {
   const [adminCategories, setAdminCategories] = useState<Record<string, string>>({});
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [premiumOnly, setPremiumOnly] = useState(false);
+  const [showPremium, setShowPremium] = useState(false);
   const [categoryDraft, setCategoryDraft] = useState("");
   const [selectedOnly, setSelectedOnly] = useState(false);
   const lastSelectionRef = useRef<string | null>(null);
@@ -986,22 +989,25 @@ export function AdminDashboard() {
   };
 
   const load = useCallback(async () => {
+    const generation = ++loadGeneration.current;
     setBusy(true);
     void api<{ servers: IdentifiedNamingServer[] }>("/api/admin/premium")
-      .then(data => setPremiumNamingServers(data.servers)).catch(() => setPremiumNamingServers([]));
+      .then(data => { if (generation === loadGeneration.current) setPremiumNamingServers(data.servers); })
+      .catch(() => { if (generation === loadGeneration.current) setPremiumNamingServers([]); });
     // Secondary data loads in parallel and never blocks the server list.
     void api<{ categories: Record<string, string> }>("/api/admin/categories")
-      .then(data => setAdminCategories(data.categories)).catch(() => {});
+      .then(data => { if (generation === loadGeneration.current) setAdminCategories(data.categories); }).catch(() => {});
     void api<any>("/api/admin/users?summary=1")
-      .then((uData) => setUserAnalytics(uData))
+      .then((uData) => { if (generation === loadGeneration.current) setUserAnalytics(uData); })
       .catch(() => {});
     void api<any>("/api/admin/db-sync")
       .then((dbData) => {
-        if (dbData?.status) setDbStatus(dbData.status);
+        if (generation === loadGeneration.current && dbData?.status) setDbStatus(dbData.status);
       })
       .catch(() => {});
     try {
       const data = await api<{ servers: ServerRecord[] }>("/api/admin/servers");
+      if (generation !== loadGeneration.current) return;
       setServers(data.servers);
       setSelectedServerIds(current => new Set([...current].filter(id => data.servers.some(server => server.id === id))));
       setServersPage((p) => Math.min(p, Math.max(0, Math.ceil(data.servers.length / PAGE_SIZE) - 1)));
@@ -1024,14 +1030,16 @@ export function AdminDashboard() {
       });
 
     } catch (error) {
-      setMsg({ ok: false, text: error instanceof Error ? error.message : "Load failed" });
+      if (generation === loadGeneration.current) setMsg({ ok: false, text: error instanceof Error ? error.message : "Load failed" });
     } finally {
-      setBusy(false);
+      if (generation === loadGeneration.current) setBusy(false);
     }
   }, [api]);
 
   useEffect(() => {
     void load();
+    const generation = loadGeneration;
+    return () => { ++generation.current; };
   }, [load]);
   const handleSyncDatabases = useCallback(async () => {
     setSyncingDb(true);
@@ -1261,6 +1269,7 @@ export function AdminDashboard() {
     let http = 0;
 
     for (const s of servers) {
+      if (!showPremium && s.isPremium) continue;
       const p = s.protocol.toLowerCase();
       if (p.startsWith("l2tp")) l2tp++;
       else if (
@@ -1281,7 +1290,7 @@ export function AdminDashboard() {
     }
 
     return [
-      { id: "all", label: "All", count: servers.length },
+      { id: "all", label: "All", count: servers.filter(server => showPremium || !server.isPremium).length },
       { id: "l2tp", label: "L2TP", count: l2tp },
       { id: "v2ray", label: "V2Ray", count: v2ray },
       { id: "openvpn", label: "OpenVPN", count: openvpn },
@@ -1290,11 +1299,12 @@ export function AdminDashboard() {
       { id: "ssh", label: "SSH", count: ssh },
       { id: "http", label: "HTTP", count: http },
     ];
-  }, [servers]);
+  }, [servers, showPremium]);
 
   const filteredServers = useMemo(() => {
     const query = serverSearch.trim().toLowerCase();
     const scoped = servers.filter(server =>
+      (showPremium || !server.isPremium) &&
       (!premiumOnly || server.isPremium) &&
       (!selectedOnly || selectedServerIds.has(server.id)) &&
       (categoryFilter === "all" || (adminCategories[server.id] || "") === categoryFilter));
@@ -1326,13 +1336,14 @@ export function AdminDashboard() {
       if (protocolFilter === "http") return p === "http";
       return true;
     });
-  }, [servers, protocolFilter, serverSearch, adminCategories, categoryFilter, selectedOnly, selectedServerIds, premiumOnly]);
+  }, [servers, protocolFilter, serverSearch, adminCategories, categoryFilter, selectedOnly, selectedServerIds, premiumOnly, showPremium]);
 
   const PAGE_SIZE = 15;
   const totalFilteredPages = Math.max(1, Math.ceil(filteredServers.length / PAGE_SIZE));
+  const currentServersPage = Math.min(serversPage, totalFilteredPages - 1);
   const displayedServers = useMemo(
-    () => filteredServers.slice(serversPage * PAGE_SIZE, (serversPage + 1) * PAGE_SIZE),
-    [filteredServers, serversPage],
+    () => filteredServers.slice(currentServersPage * PAGE_SIZE, (currentServersPage + 1) * PAGE_SIZE),
+    [filteredServers, currentServersPage],
   );
 
   const filteredCredentialServers = useMemo(
@@ -2134,7 +2145,7 @@ export function AdminDashboard() {
   }, [api, load]);
 
   const bulkServerAction = useCallback(async (action: "enable-all" | "disable-all" | "delete-all") => {
-    if (action === "delete-all" && !window.confirm("Delete every stored server? This cannot be undone.")) {
+    if (action === "delete-all" && !window.confirm("Delete every server in the fleet, including Premium servers hidden by the list toggle? This cannot be undone.")) {
       return;
     }
 
@@ -2753,14 +2764,14 @@ export function AdminDashboard() {
     setForm((current) => ({ ...current, [key]: value }));
 
   return (
-    <div className="flex flex-col md:flex-row min-h-[calc(100vh-6.5rem)] overflow-clip rounded-2xl border border-white/6 bg-zinc-950/80 text-zinc-100 shadow-2xl backdrop-blur-xl">
+    <div className={`${styles.dashboard} flex flex-col md:flex-row min-h-[calc(100vh-6.5rem)] overflow-clip rounded-[1.6rem] border border-white/8 text-zinc-100 shadow-2xl backdrop-blur-xl`}>
       {/* Sidebar */}
-      <aside className="flex flex-col md:w-64 flex-shrink-0 border-b md:border-b-0 md:border-r border-white/5 bg-black/20">
+      <aside className={`${styles.sidebar} flex flex-col md:sticky md:top-16 md:h-[calc(100vh-4rem)] md:w-72 md:overflow-y-auto flex-shrink-0 border-b md:border-b-0 md:border-r border-white/5`}>
         {/* Protocol nav */}
-        <nav aria-label="Control panel sections" className="flex md:flex-col overflow-x-auto md:overflow-y-auto gap-1 md:gap-0 px-2 py-2 md:py-3 scrollbar-none">
+        <nav aria-label="Control panel sections" className={`${styles.navigation} flex md:flex-col overflow-x-auto md:overflow-y-auto gap-1 md:gap-0 px-2 py-2 md:py-4 scrollbar-none`}>
           {(["protocols", "manage"] as const).map((group) => (
             <div key={group} className="flex md:flex-col gap-1 md:gap-0.5 md:mb-3">
-              <p className="hidden md:block px-3 pb-1.5 pt-1 text-[10px] font-semibold uppercase tracking-[0.2em] text-zinc-600">
+              <p className={`${styles.navigationHeading} hidden md:block px-3 pb-1.5 pt-1 text-[10px] font-semibold uppercase tracking-[0.2em] text-zinc-600`}>
                 {group === "protocols" ? "Add server" : "Manage"}
               </p>
               {PROTOCOLS.filter((item) => NAV_META[item.id].group === group).map((item) => {
@@ -2776,8 +2787,8 @@ export function AdminDashboard() {
                     type="button"
                     aria-current={isActive ? "page" : undefined}
                     onClick={() => { setTab(item.id); setMsg(null); }}
-                    className={`group relative flex items-center gap-2.5 whitespace-nowrap md:w-full rounded-xl px-2 py-1.5 text-left transition-all ${
-                      isActive ? "bg-gradient-to-r from-white/10 to-white/[0.03] ring-1 ring-white/10 shadow-lg shadow-black/20" : "hover:bg-white/5"
+                    className={`${styles.navItem} group relative flex items-center gap-2.5 whitespace-nowrap md:w-full rounded-xl px-2.5 py-2 text-left transition-all ${
+                      isActive ? `${styles.navItemActive} bg-gradient-to-r from-white/10 to-white/[0.03] ring-1 ring-white/10 shadow-lg shadow-black/20` : "hover:bg-white/5"
                     }`}
                   >
                     {isActive ? <span className="absolute -left-2 top-1/2 hidden h-5 w-1 -translate-y-1/2 rounded-r-full bg-cyan-400 md:block" /> : null}
@@ -2802,7 +2813,7 @@ export function AdminDashboard() {
         {/* Stats + actions */}
         <div className="hidden md:block border-t border-white/5 px-3 py-3 space-y-2">
           {/* Server & Location stats */}
-          <div className="rounded-xl border border-white/6 bg-white/3 p-3 space-y-2.5">
+          <div className={`${styles.summaryCard} rounded-xl border border-white/6 bg-white/3 p-3.5 space-y-2.5`}>
             <div>
               <div className="flex items-center justify-between">
                 <p className="text-[10px] uppercase tracking-[0.18em] text-zinc-500">Live servers</p>
@@ -2833,7 +2844,7 @@ export function AdminDashboard() {
             tabIndex={0}
             onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setTab("users"); setMsg(null); } }}
             aria-label="View active user telemetry"
-            className="cursor-pointer rounded-xl border border-white/6 bg-white/3 p-3 space-y-2.5 transition hover:border-cyan-500/30 hover:bg-white/5"
+            className={`${styles.summaryCard} cursor-pointer rounded-xl border border-white/6 bg-white/3 p-3.5 space-y-2.5 transition hover:border-cyan-500/30 hover:bg-white/5`}
             title="Click to view full Active Users telemetry"
           >
             {/* Windows summary */}
@@ -2909,7 +2920,7 @@ export function AdminDashboard() {
             role="button"
             tabIndex={0}
             onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setTab("safety"); setMsg(null); } }}
-            className="cursor-pointer rounded-xl border border-white/6 bg-white/3 p-3 space-y-1.5 transition hover:border-emerald-500/30 hover:bg-white/5"
+            className={`${styles.summaryCard} cursor-pointer rounded-xl border border-white/6 bg-white/3 p-3.5 space-y-1.5 transition hover:border-emerald-500/30 hover:bg-white/5`}
             title="Click to open Catalog & Safety panel"
           >
             <div className="flex items-center justify-between">
@@ -2922,7 +2933,7 @@ export function AdminDashboard() {
             <p className="text-[11px] text-zinc-400">V2 publication, client version gates & endpoint duplicates.</p>
           </div>
           {/* Database Engine & Sync */}
-          <div className="rounded-xl border border-white/6 bg-white/3 p-3 space-y-2.5">
+          <div className={`${styles.summaryCard} rounded-xl border border-white/6 bg-white/3 p-3.5 space-y-2.5`}>
             <div className="flex items-center justify-between">
               <span className="text-[10px] uppercase tracking-[0.18em] text-zinc-500 flex items-center gap-1.5">
                 <span className="inline-block w-1.5 h-1.5 rounded-full bg-violet-400" />
@@ -2976,7 +2987,7 @@ export function AdminDashboard() {
 
       {/* Main content */}
       <main className="flex-1 min-w-0 max-w-full">
-        <div className="sticky top-14 z-20 border-b border-white/5 bg-zinc-950/90 px-4 py-4 backdrop-blur-xl sm:px-6">
+        <div className={`${styles.toolbar} sticky top-16 z-20 border-b border-white/5 px-4 py-4 sm:px-6`}>
           {(() => {
             const current = PROTOCOLS.find((item) => item.id === tab);
             const meta = NAV_META[tab];
@@ -3057,7 +3068,7 @@ export function AdminDashboard() {
             ) : tab === "premium" ? <PremiumPanel /> : tab === "safety" ? (
               <><JumpJumpPanel /><JumpJumpPanel provider="Lantern" /><AccessPolicyPanel api={api} busy={busy} setBusy={setBusy} setMsg={setMsg} /></>
             ) : tab !== "bulk" ? (
-              <div className="rounded-2xl border border-zinc-900 bg-zinc-950/70 p-4">
+              <div className={`${styles.formPanel} rounded-2xl border p-4`}>
                 <div className="grid gap-4 md:grid-cols-2">
                   <ServerNameField label="Server name" value={form.name} onChange={(value) => set("name", value)} placeholder="Germany Premium #1" autoName={autoName} onAutoNameChange={setAutoName} autoNameAvailable={!editingServerId} previewNames={autoNamePreview.names} previewHint={autoNamePreview.hint} previewNote={autoNamePreview.note} />
                   <CountrySelector country={form.country} name={form.name} set={set} />
@@ -4024,7 +4035,7 @@ export function AdminDashboard() {
                 </div>
               </div>
             ) : (
-              <div className="rounded-2xl border border-zinc-900 bg-zinc-950/70 p-4">
+              <div className={`${styles.formPanel} rounded-2xl border p-4`}>
                 <TextArea
                   label="Bulk import"
                   value={bulk}
@@ -4076,21 +4087,32 @@ or
               </div>
             ) : null}
 
-            <div className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-zinc-900 bg-zinc-950/70 p-3.5 sm:p-5 lg:p-5">
+            <div className={`${styles.serverPanel} min-w-0 max-w-full overflow-hidden rounded-2xl border p-3.5 sm:p-5 lg:p-5`}>
               <div className="mb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div>
                   <h4 className="flex items-center gap-2 text-base font-semibold tracking-tight text-zinc-50">
-                    Stored servers
-                    <span className="rounded-md bg-white/6 px-1.5 py-0.5 font-mono text-xs text-zinc-400">{stats.total}</span>
+                    Server fleet
+                    <span className="rounded-md bg-white/6 px-1.5 py-0.5 font-mono text-xs text-zinc-400">{filteredServers.length} / {stats.total}</span>
                   </h4>
                   <p className="mt-0.5 text-xs text-zinc-500">
-                    <span className="text-cyan-400">{stats.locations} active locations</span>
-                    {protocolFilter !== "all" && filteredLocationsCount !== stats.locations ? ` (${filteredLocationsCount} in filter)` : ""}
+                    <span className="text-cyan-400">{filteredLocationsCount} locations in view</span>
                     <span className="mx-1.5 text-zinc-700">•</span>
                     <span className="text-emerald-400">{userAnalytics?.platforms?.android?.total ?? "—"} Android users</span> ({userAnalytics?.platforms?.android?.active24h ?? "—"} today)
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <label className={`${styles.premiumSwitch} inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium`} title="When off, Premium servers are excluded from list filters and selection actions. Fleet-wide Enable all, Disable all and Delete all still apply to every server.">
+                    <input type="checkbox" checked={showPremium} onChange={event => {
+                      const visible = event.target.checked;
+                      setShowPremium(visible);
+                      setPremiumOnly(false);
+                      setServersPage(0);
+                      if (!visible) setSelectedServerIds(current => new Set([...current].filter(id => !servers.some(server => server.id === id && server.isPremium))));
+                    }} className="sr-only" aria-label="Show Premium servers" />
+                    <span aria-hidden="true" className={`${styles.switchTrack} relative h-4 w-7 rounded-full transition-colors`}><span className={`${styles.switchThumb} absolute left-0.5 top-0.5 h-3 w-3 rounded-full transition-transform`} /></span>
+                    <span>Show Premium</span>
+                    <span className="font-mono opacity-70">{servers.filter(server => server.isPremium).length}</span>
+                  </label>
                   {hasPendingReorder && (
                     <button
                       type="button"
@@ -4107,7 +4129,7 @@ or
                     disabled={busy || stats.total === 0}
                     className="rounded-lg border border-emerald-700/50 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/10 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Enable all
+                    Enable all · fleet
                   </button>
                   <button
                     type="button"
@@ -4115,7 +4137,7 @@ or
                     disabled={busy || stats.total === 0}
                     className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Disable all
+                    Disable all · fleet
                   </button>
                   <button
                     type="button"
@@ -4123,7 +4145,7 @@ or
                     disabled={busy || stats.total === 0}
                     className="rounded-lg border border-rose-700/50 px-3 py-1.5 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/10 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    Delete all
+                    Delete all · fleet
                   </button>
                 </div>
               </div>
@@ -4147,7 +4169,7 @@ or
 
               {/* Protocol Filter Tabs */}
               <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
-                <button type="button" aria-pressed={premiumOnly} onClick={() => { setPremiumOnly(value => !value); setServersPage(0); }} className={`rounded-lg border px-3 py-2 ${premiumOnly ? "border-amber-400/50 bg-amber-400/15 text-amber-200" : "border-white/15 text-zinc-300"}`}>★ Premium</button>
+                {showPremium ? <button type="button" aria-pressed={premiumOnly} onClick={() => { setPremiumOnly(value => !value); setServersPage(0); }} className={`rounded-lg border px-3 py-2 ${premiumOnly ? "border-amber-400/50 bg-amber-400/15 text-amber-200" : "border-white/15 text-zinc-300"}`}>★ Premium only</button> : null}
                 <select aria-label="Admin category filter" value={categoryFilter} onChange={event => { setCategoryFilter(event.target.value); setServersPage(0); }} className="rounded-lg bg-zinc-900 p-2">
                   <option value="all">All admin categories</option><option value="">Uncategorized</option>
                   {[...new Set(Object.values(adminCategories).filter(Boolean))].sort().map(category => <option key={category} value={category}>{category}</option>)}
@@ -4494,7 +4516,7 @@ or
                 </div>
               ) : null}
 
-              <div className="grid gap-1.5">
+              <div className={`${styles.serverRows} grid gap-2`}>
                 {displayedServers.map((server) => {
                   const supportsCredentials = protocolSupportsCredentials(server.protocol);
                   const serverIndexInAll = servers.findIndex((s) => s.id === server.id);
@@ -4511,7 +4533,7 @@ or
                     return "bg-zinc-800 text-zinc-400";
                   })();
                   return (
-                  <div key={server.id} className={`group relative min-w-0 max-w-full overflow-hidden rounded-xl border py-2.5 pl-4 pr-3 transition ${
+                  <div key={server.id} className={`${styles.serverRow} group relative min-w-0 max-w-full overflow-hidden rounded-xl border py-3 pl-4 pr-3 transition ${
                     selectedServerIds.has(server.id)
                       ? "border-cyan-500/40 bg-cyan-500/[0.06]"
                       : "border-white/5 bg-white/[0.025] hover:border-white/10 hover:bg-white/[0.045]"
@@ -4629,7 +4651,9 @@ or
                 )})}
                 {filteredServers.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-white/8 px-4 py-10 text-center text-sm text-zinc-600">
-                    {servers.length === 0
+                    {servers.length > 0 && !showPremium && servers.every(server => server.isPremium)
+                      ? "All stored servers are Premium and hidden. Enable Show Premium to display them."
+                      : servers.length === 0
                       ? "No servers yet. Use one of the builders above to create the first profile."
                       : serverSearch.trim()
                         ? `No servers match "${serverSearch.trim()}".`
@@ -4643,19 +4667,19 @@ or
                   <button
                     type="button"
                     className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-40 disabled:cursor-not-allowed"
-                    onClick={() => setServersPage((p) => Math.max(0, p - 1))}
-                    disabled={serversPage === 0}
+                    onClick={() => setServersPage(Math.max(0, currentServersPage - 1))}
+                    disabled={currentServersPage === 0}
                   >
                     Prev
                   </button>
                   <div className="text-xs text-zinc-500">
-                    Page {serversPage + 1} / {totalFilteredPages}
+                    Page {currentServersPage + 1} / {totalFilteredPages} <span className="ml-2">· {filteredServers.length} results</span>
                   </div>
                   <button
                     type="button"
                     className="rounded-2xl border border-zinc-800 bg-zinc-950 px-4 py-2 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-40 disabled:cursor-not-allowed"
-                    onClick={() => setServersPage((p) => Math.min(totalFilteredPages - 1, p + 1))}
-                    disabled={serversPage >= totalFilteredPages - 1}
+                    onClick={() => setServersPage(Math.min(totalFilteredPages - 1, currentServersPage + 1))}
+                    disabled={currentServersPage >= totalFilteredPages - 1}
                   >
                     Next
                   </button>

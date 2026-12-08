@@ -1,0 +1,93 @@
+.dashboard {
+  --admin-panel: rgba(13, 16, 24, 0.88);
+  background:
+    radial-gradient(circle at 84% 0%, rgba(34, 211, 238, 0.09), transparent 30%),
+    radial-gradient(circle at 0% 70%, rgba(99, 102, 241, 0.08), transparent 28%),
+    var(--admin-panel);
+}
+
+.sidebar {
+  background: linear-gradient(180deg, rgba(7, 10, 17, 0.92), rgba(6, 8, 13, 0.72));
+}
+
+.navigation {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(113, 113, 122, 0.45) transparent;
+}
+
+.navigationHeading {
+  color: rgba(148, 163, 184, 0.62);
+}
+
+.navItem {
+  color: rgba(228, 228, 231, 0.78);
+}
+
+.navItemActive {
+  box-shadow: inset 3px 0 0 rgb(34 211 238), 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+.summaryCard {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.018));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+}
+
+.toolbar {
+  background: linear-gradient(180deg, rgba(13, 16, 24, 0.96), rgba(13, 16, 24, 0.82));
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.18);
+}
+
+.serverPanel {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(5, 7, 12, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025), 0 18px 50px rgba(0, 0, 0, 0.16);
+}
+
+.formPanel {
+  border-color: rgba(255, 255, 255, 0.075);
+  background: linear-gradient(145deg, rgba(15, 19, 28, 0.9), rgba(9, 11, 17, 0.8));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 14px 40px rgba(0, 0, 0, 0.13);
+}
+
+.serverRows {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 1100px;
+}
+
+.serverRow {
+  border-color: rgba(255, 255, 255, 0.075);
+  background: linear-gradient(110deg, rgba(255, 255, 255, 0.032), rgba(255, 255, 255, 0.012));
+}
+
+.serverRow:hover {
+  border-color: rgba(103, 232, 249, 0.2);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+}
+
+.premiumSwitch {
+  border-color: rgba(245, 158, 11, 0.28);
+  background: rgba(245, 158, 11, 0.08);
+  color: rgb(253 230 138);
+}
+
+.premiumSwitch:has(input:focus-visible) {
+  outline: 2px solid rgb(103 232 249);
+  outline-offset: 2px;
+}
+
+.switchTrack {
+  background: rgb(63 63 70);
+}
+
+.switchThumb {
+  background: rgb(161 161 170);
+}
+
+.premiumSwitch:has(input:checked) .switchTrack {
+  background: rgb(245 158 11);
+}
+
+.premiumSwitch:has(input:checked) .switchThumb {
+  background: rgb(255 251 235);
+  transform: translateX(0.75rem);
+}

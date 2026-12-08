@@ -55,17 +55,28 @@ test("admin actions require authorization and validated payloads; trial pause is
   assert.match(post, /admin_trial_settings/);
 });
 
-test("main server Premium filter composes with selection, category and search", async () => {
+test("main server Premium visibility toggle composes with selection, category and search", async () => {
   const dashboard = await readFile(new URL("../../src/components/admin-dashboard.tsx", import.meta.url), "utf8");
   const body = dashboard.match(/const filteredServers = useMemo\(\(\) => \{([^]*?)\n  \}, \[servers/)?.[1];
   assert.ok(body);
-  const filter = new Function("servers", "premiumOnly", "selectedOnly", "selectedServerIds", "categoryFilter", "adminCategories", "serverSearch", "protocolFilter", body);
+  const filter = new Function("servers", "premiumOnly", "showPremium", "selectedOnly", "selectedServerIds", "categoryFilter", "adminCategories", "serverSearch", "protocolFilter", body);
   const servers = [
     { id: "free", name: "Germany free", isPremium: false },
     { id: "premium", name: "Germany paid", isPremium: true },
     { id: "other", name: "France", isPremium: true },
   ];
-  assert.deepEqual(filter(servers, true, false, new Set(), "all", {}, "", "all").map(s => s.id), ["premium", "other"]);
-  assert.deepEqual(filter(servers, true, true, new Set(["premium", "free"]), "group", { premium: "group" }, "germany", "all").map(s => s.id), ["premium"]);
-  assert.equal(filter(servers, false, false, new Set(), "all", {}, "", "all").length, 3);
+  assert.deepEqual(filter(servers, false, false, false, new Set(), "all", {}, "", "all").map(s => s.id), ["free"]);
+  assert.deepEqual(filter(servers, false, true, false, new Set(), "all", {}, "", "all").map(s => s.id), ["free", "premium", "other"]);
+  assert.deepEqual(filter(servers, true, true, true, new Set(["premium", "free"]), "group", { premium: "group" }, "germany", "all").map(s => s.id), ["premium"]);
+  assert.equal(filter(servers, false, false, true, new Set(["premium"]), "all", {}, "", "all").length, 0);
+  assert.match(dashboard, /aria-label="Show Premium servers"/);
+  assert.match(dashboard, /Delete all · fleet/);
+  assert.match(dashboard, /When off, Premium servers are excluded from list filters and selection actions/);
+  assert.match(dashboard, /including Premium servers hidden by the list toggle/);
+  const allCount = dashboard.match(/\{ id: "all", label: "All", count: ([^}]+) \}/)?.[1];
+  assert.ok(allCount);
+  assert.equal(new Function("servers", "showPremium", `return ${allCount}`)(servers, false), 1);
+  assert.equal(new Function("servers", "showPremium", `return ${allCount}`)(servers, true), 3);
+  assert.match(dashboard, /const currentServersPage = Math\.min\(serversPage, totalFilteredPages - 1\)/);
+  assert.match(dashboard, /filteredServers\.slice\(currentServersPage \* PAGE_SIZE, \(currentServersPage \+ 1\) \* PAGE_SIZE\)/);
 });

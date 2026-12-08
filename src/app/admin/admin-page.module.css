@@ -1,0 +1,11 @@
+.page {
+  background:
+    radial-gradient(ellipse at 78% -12%, rgba(8, 145, 178, 0.12), transparent 42%),
+    radial-gradient(ellipse at 0% 35%, rgba(79, 70, 229, 0.08), transparent 38%),
+    #07090e;
+}
+
+.header {
+  background: rgba(7, 9, 14, 0.82);
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.25);
+}
