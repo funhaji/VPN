@@ -3055,7 +3055,7 @@ export function AdminDashboard() {
             ) : tab === "users" ? (
               <ActiveUsersPanel api={api} setMsg={setMsg} />
             ) : tab === "premium" ? <PremiumPanel /> : tab === "safety" ? (
-              <><JumpJumpPanel /><AccessPolicyPanel api={api} busy={busy} setBusy={setBusy} setMsg={setMsg} /></>
+              <><JumpJumpPanel /><JumpJumpPanel provider="Lantern" /><AccessPolicyPanel api={api} busy={busy} setBusy={setBusy} setMsg={setMsg} /></>
             ) : tab !== "bulk" ? (
               <div className="rounded-2xl border border-zinc-900 bg-zinc-950/70 p-4">
                 <div className="grid gap-4 md:grid-cols-2">

@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { authenticatePremium, digest, premiumRateLimit, PremiumError } from "@/lib/premium-proof";
 import { ensurePremiumSchema } from "@/lib/premium-db";
-import { logoutPremium, premiumAccount, premiumLease, premiumPingCatalog, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
+import { logoutPremium, premiumAccount, premiumLease, premiumAutoSession, premiumPingCatalog, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
 import { blockPremiumRequest, enforcePremiumAccess, premiumSourceIp } from "@/lib/premium-access";
 
@@ -50,7 +50,17 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
     }
     if (operation === "ping-catalog") {
       await premiumRateLimit(`ping-leases:${deviceHash}`, 8);
-      try { return Response.json(await premiumPingCatalog(deviceHash, data.after), { headers }); }
+      try { return Response.json(await premiumPingCatalog(deviceHash, data.after, data.autoConnect === true), { headers }); }
+      catch (error) {
+        if (!(error instanceof PremiumError) || error.code !== "inactive_binding") throw error;
+        await blockPremiumRequest(request, "Premium credential request without an active bound subscription");
+        throw new PremiumError("Premium access blocked", 403, "access_blocked");
+      }
+    }
+    if (operation === "auto-session") {
+      await premiumRateLimit(`auto-session:${deviceHash}`, 30);
+      if (typeof data.serverId !== "string" || typeof data.configRevision !== "string") throw new PremiumError("Invalid auto selection", 400);
+      try { return Response.json(await premiumAutoSession(deviceHash, data.serverId, data.configRevision), { headers }); }
       catch (error) {
         if (!(error instanceof PremiumError) || error.code !== "inactive_binding") throw error;
         await blockPremiumRequest(request, "Premium credential request without an active bound subscription");

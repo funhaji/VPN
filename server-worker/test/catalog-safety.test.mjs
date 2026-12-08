@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { validateCatalog as android } from "../../../android/src/lib/catalogValidation.ts";
-import { validateCatalog as windows } from "../../../app/src/lib/catalogValidation.ts";
+import { validateCatalog as windows } from "../../../windows/src/lib/catalogValidation.ts";
 import { findServerDuplicates, normalizeHost } from "../../src/lib/server-duplicates.ts";
 import { legacyNoticeEntries } from "../../src/lib/legacy-notice-entries.ts";
 import { readFile } from "node:fs/promises";
@@ -46,7 +46,7 @@ test("all 20 bilingual notices pass the actual client catalog filters without co
   assert.equal(entries.length, 20);
   assert.equal(new Set(entries.map(entry => entry.id)).size, 20);
   assert.equal(entries.filter(entry => /[\u0600-\u06ff]/.test(entry.name)).length, 10);
-  for (const platform of ["android", "app"]) {
+  for (const platform of ["android", "windows"]) {
     const source = await readFile(new URL(`../../../${platform}/src/App.tsx`, import.meta.url), "utf8");
     const filter = source.match(/const isUsableServer = \([\s\S]*?\n};/)?.[0];
     assert.ok(filter, `${platform} catalog filter must be located`);

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { changedServerIds as androidChanges, sameConnection as androidSame } from "../../../android/src/lib/catalogLifecycle.ts";
-import { changedServerIds as windowsChanges, sameConnection as windowsSame } from "../../../app/src/lib/catalogLifecycle.ts";
+import { changedServerIds as windowsChanges, sameConnection as windowsSame } from "../../../windows/src/lib/catalogLifecycle.ts";
 
 for (const [platform, changes, same] of [["android", androidChanges, androidSame], ["windows", windowsChanges, windowsSame]]) {
   const original = { id: "stable-id", name: "Germany", protocol: "vless", rawConfig: "vless://credential@host",

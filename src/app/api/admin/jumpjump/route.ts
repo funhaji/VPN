@@ -17,7 +17,8 @@ async function publishJumpJumpChange() {
     // Publish only the provider switch. Preserve normal servers and policy,
     // remove old centrally fetched credentials even when enabling discovery.
     const servers = previous.snapshot.servers.filter((server: Parameters<typeof isJumpJumpServer>[0]) => !isJumpJumpServer(server));
-    await publishCatalog({ servers, allServersRemoved: servers.length === 0, jumpJumpEnabled: enabled }, previous.policy, status.generation, process.env);
+    await publishCatalog({ servers, allServersRemoved: servers.length === 0, jumpJumpEnabled: enabled,
+      lanternEnabled: previous.snapshot.lanternEnabled !== false }, previous.policy, status.generation, process.env);
     return;
   }
   let catalog;

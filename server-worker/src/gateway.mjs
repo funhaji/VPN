@@ -60,6 +60,7 @@ export async function gateway(request, adapter) {
       return reply(await signDocument({ version: 2, ...binding, revision: snapshot.revision, issuedAt, expiresAt: issuedAt + 300_000,
         allServersRemoved: snapshot.allServersRemoved === true,
         jumpJumpEnabled: snapshot.jumpJumpEnabled === true,
+        lanternEnabled: snapshot.lanternEnabled !== false,
         servers: snapshot.servers.map(catalogMetadata),
       }, adapter.signingKey, adapter.keyId));
     }

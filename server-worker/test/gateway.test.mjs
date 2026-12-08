@@ -51,6 +51,13 @@ test("device discovery switch is inside the signed catalog and defaults closed",
   }
 });
 
+test("Lantern discovery is signed, defaults enabled for older publications, and preserves explicit disable", async () => {
+  for (const enabled of [undefined, false, true]) {
+    const response = await gateway(await request(), adapter({ publication: async () => ({ ...publication, snapshot: { ...snapshot, lanternEnabled: enabled } }) }));
+    assert.equal((await signedBody(response)).lanternEnabled, enabled !== false);
+  }
+});
+
 test("proofs tolerate carrier IP changes but reject payload tampering, stale time, and replay", async () => {
   const req = await request();
   const body = await req.clone().text();

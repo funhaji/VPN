@@ -340,7 +340,7 @@ export async function premiumPingLeases(deviceHash: string, serverIds: string[])
 }
 
 /** Probe credentials only: one catalog read, no per-server accounting writes. */
-export async function premiumPingCatalog(deviceHash: string, after?: string) {
+export async function premiumPingCatalog(deviceHash: string, after?: string, autoConnect = false) {
   if (after !== undefined && (typeof after !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(after))) {
     throw new PremiumError("Invalid catalog cursor", 400);
   }
@@ -365,7 +365,8 @@ export async function premiumPingCatalog(deviceHash: string, after?: string) {
         const runtime = buildRuntimeProfile({ protocol: profile.protocol, options }, profile.rawConfig);
         if (runtime.supported && ["xray", "xray-core", "sing-box", "xray-jumpjump"].includes(String(runtime.engine)) &&
             runtime.outbound && typeof runtime.outbound === "object" && !Array.isArray(runtime.outbound)) {
-          probe = { engine: runtime.engine, outbound: runtime.outbound };
+          probe = { engine: runtime.engine, outbound: runtime.outbound,
+            ...(autoConnect ? { rawConfig: profile.rawConfig, configRevision: digest(row.config_json) } : {}) };
         }
       } catch { /* One malformed provider profile is unavailable; other rows remain usable. */ }
       const entry = { ...server, probe: probe ?? null };
@@ -379,6 +380,34 @@ export async function premiumPingCatalog(deviceHash: string, after?: string) {
     const remainingMs = Math.min(300_000, new Date(sub.expires_at).getTime() - Date.now());
     if (!(remainingMs > 0)) throw new PremiumError("Premium no longer active", 403);
     return { servers, remainingMs, next: servers.length < rows.length ? servers[servers.length - 1].id : null };
+  });
+}
+
+/** Auto-only promotion: revalidate the winner and issue accounting metadata,
+ * without decrypting or sending credentials the scan already prepared. */
+export async function premiumAutoSession(deviceHash: string, serverId: string, configRevision: string) {
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(serverId) ||
+      !/^[A-Za-z0-9_-]{43}$/.test(configRevision)) throw new PremiumError("Invalid auto selection", 400);
+  return premiumDb().begin(async tx => {
+    const [binding] = await tx`SELECT active_subscription FROM premium_devices
+      WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR SHARE`;
+    if (!binding?.active_subscription) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
+    const [sub] = await tx`SELECT expires_at, traffic_limit, used_bytes FROM premium_subscriptions
+      WHERE id = ${binding.active_subscription} AND revoked_at IS NULL
+        AND expires_at > NOW() AND used_bytes < traffic_limit FOR SHARE`;
+    if (!sub) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
+    const [server] = await tx`SELECT config_json FROM premium_servers WHERE id = ${serverId} AND enabled = TRUE FOR SHARE`;
+    if (!server || digest(server.config_json) !== configRevision) throw new PremiumError("Server changed; run Auto Connect again", 409, "server_changed");
+    const now = Date.now();
+    const subscriptionRemainingMs = new Date(sub.expires_at).getTime() - now;
+    const leaseRemainingMs = Math.min(300_000, subscriptionRemainingMs);
+    if (!(leaseRemainingMs > 0)) throw new PremiumError("Premium no longer active", 403);
+    const id = randomUUID();
+    await tx`INSERT INTO premium_usage_sessions(id, device_hash, subscription_id, server_id)
+      VALUES(${id}, ${deviceHash}, ${binding.active_subscription}, ${serverId})`;
+    return { id, expiresAt: new Date(now + leaseRemainingMs).toISOString(), leaseRemainingMs,
+      subscriptionExpiresAt: new Date(sub.expires_at).toISOString(), subscriptionRemainingMs,
+      remainingBytes: Math.max(0, Number(sub.traffic_limit) - Number(sub.used_bytes)) };
   });
 }
 

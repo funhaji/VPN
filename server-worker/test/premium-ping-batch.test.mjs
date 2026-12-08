@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
+const digest = value => createHash("sha256").update(value).digest("base64url");
 
 const source = await readFile(new URL("../../src/lib/premium-service.ts", import.meta.url), "utf8");
 const functions = stripTypeScriptTypes(source.slice(source.indexOf("export async function premiumPingLeases"),
@@ -22,16 +23,43 @@ function fixture(count, failure) {
       if (failure === "disabled" && query.includes("FOR SHARE")) return [];
       return query.includes("id >") ? rows.filter(row => row.id > args[0]).slice(0, 2049) : rows;
     }
-    if (query.includes("INSERT INTO premium_usage_sessions")) { assert.equal(args[2].length, rows.length); return []; }
+    if (query.includes("INSERT INTO premium_usage_sessions")) { if (query.includes("jsonb_to_recordset")) assert.equal(args[2].length, rows.length); return []; }
     assert.fail(query);
   };
   sql.begin = fn => fn(sql);
   sql.json = rows => rows;
-  const api = new Function("premiumDb", "PremiumError", "randomUUID", "decryptConfig", "detectProfileMetadata", "buildRuntimeProfile",
-    `${functions};return { premiumPingLeases, premiumPingCatalog };`)(() => sql, PremiumError, randomUUID, x => x, rawConfig => ({ rawConfig, protocol: "vless" }),
+  const api = new Function("digest", "premiumDb", "PremiumError", "randomUUID", "decryptConfig", "detectProfileMetadata", "buildRuntimeProfile",
+    `${functions};return { premiumPingLeases, premiumPingCatalog, premiumAutoSession };`)(digest, () => sql, PremiumError, randomUUID, x => x, rawConfig => ({ rawConfig, protocol: "vless" }),
       () => ({ supported: true, engine: "xray", outbound: { type: "vless" } }));
   return { ...api, rows, queries };
 }
+
+test("auto promotion reuses prepared profile with one fresh accounted session and no credential response", async () => {
+  const f = fixture(1);
+  const ordinary = await f.premiumPingCatalog("device");
+  assert.equal(ordinary.servers[0].probe.rawConfig, undefined);
+  const auto = await f.premiumPingCatalog("device", undefined, true);
+  const probe = auto.servers[0].probe;
+  assert.equal(probe.rawConfig, "fixture");
+  assert.equal(probe.configRevision, digest(f.rows[0].config_json));
+  f.queries.length = 0;
+  const first = await f.premiumAutoSession("device", f.rows[0].id, probe.configRevision);
+  const second = await f.premiumAutoSession("device", f.rows[0].id, probe.configRevision);
+  assert.notEqual(first.id, second.id);
+  assert.equal(f.queries.length, 8, "3 authorization SELECTs and 1 session INSERT per connection");
+  assert.equal(first.rawConfig, undefined);
+  assert.equal(first.runtimeProfile, undefined);
+  assert.ok(first.leaseRemainingMs > 0);
+  for (const failure of ["inactive", "revoked", "disabled"]) {
+    const rejected = fixture(1, failure);
+    await assert.rejects(rejected.premiumAutoSession("device", rejected.rows[0].id, probe.configRevision));
+    assert.ok(!rejected.queries.some(q => q.includes("INSERT")));
+  }
+  f.rows[0].config_json = '"changed"';
+  f.queries.length = 0;
+  await assert.rejects(f.premiumAutoSession("device", f.rows[0].id, probe.configRevision), e => e.code === "server_changed");
+  assert.ok(!f.queries.some(q => q.includes("INSERT")));
+});
 
 test("legacy batch validates inputs and preserves individual accounted lease responses in six statements", async () => {
   const f = fixture(64);

@@ -4,6 +4,7 @@ import { unstable_cache } from "next/cache";
 import { getCatalogCacheVersion, getLastUsedProvider, listServers, PUBLIC_DATA_TAG } from "@/lib/db";
 import { jumpJumpProfile } from "@/lib/jumpjump";
 import { jumpJumpEnabled, isJumpJumpServer } from "@/lib/jumpjump-settings";
+import { lanternEnabled, isLanternServer } from "@/lib/lantern-settings";
 import { parseWireGuardConf } from "@/lib/profile-import";
 import type { ProtocolOptions, ServerRecord } from "@/types/server";
 import { getAccessPolicy } from "@/lib/access-policy";
@@ -1274,7 +1275,8 @@ export async function compilePublicationCatalog(authorizeEmpty = false) {
   // versions consume it with no premium logic and would expose them for free.
   const source = await listServers(true, true);
   const includeJumpJump = await jumpJumpEnabled();
-  const servers = source.filter(server => !isJumpJumpServer(server)).map(server => {
+  const includeLantern = await lanternEnabled();
+  const servers = source.filter(server => !isJumpJumpServer(server) && !isLanternServer(server)).map(server => {
     const rawConfig = decryptConfig(server.encryptedConfig);
     return {
       id: server.id,
@@ -1289,9 +1291,9 @@ export async function compilePublicationCatalog(authorizeEmpty = false) {
     };
   });
   if (servers.some(server => server.runtimeProfile.supported !== true)) throw new Error("Fix unsupported enabled profiles before publishing");
-  if (servers.length === 0 && !authorizeEmpty && !includeJumpJump) throw new Error("Empty catalog is not authorized");
+  if (servers.length === 0 && !authorizeEmpty && !includeJumpJump && !includeLantern) throw new Error("Empty catalog is not authorized");
   if (servers.length > 0 && authorizeEmpty) throw new Error("Cannot authorize removal while enabled servers exist");
-  return { servers, allServersRemoved: servers.length === 0, jumpJumpEnabled: includeJumpJump };
+  return { servers, allServersRemoved: servers.length === 0, jumpJumpEnabled: includeJumpJump, lanternEnabled: includeLantern };
 }
 
 const filterByProtocol = (catalog: CatalogEntry[], requestedProtocol: string): CatalogEntry[] => {
@@ -1328,7 +1330,7 @@ const CATALOG_PROTOCOLS = new Set(["all", "v2ray", "openvpn", "wireguard", "wg",
   "vless", "vmess", "trojan", "ss", "shadowsocks", "hysteria", "hysteria2", "tuic", "l2tp", "socks", "socks5"]);
 
 // Per-instance cache of the final encrypted response (per protocol filter).
-const encryptedCache = new Map<string, { version: number; payload: unknown; provider: string; expiresAt: number; removalGeneration?: string; jumpJump: boolean }>();
+const encryptedCache = new Map<string, { version: number; payload: unknown; provider: string; expiresAt: number; removalGeneration?: string; jumpJump: boolean; lantern: boolean }>();
 
 const CACHE_HEADERS = {
   "Cache-Control": "private, no-store, max-age=0",
@@ -1344,8 +1346,9 @@ export async function GET(request: NextRequest) {
   // a cached real catalog after an administrator has disabled legacy access.
   let policy;
   let includeJumpJump: boolean;
+  let includeLantern: boolean;
   try {
-    [policy, includeJumpJump] = await Promise.all([getAccessPolicy(), jumpJumpEnabled()]);
+    [policy, includeJumpJump, includeLantern] = await Promise.all([getAccessPolicy(), jumpJumpEnabled(), lanternEnabled()]);
   } catch {
     return NextResponse.json({ error: "Access policy unavailable" }, { status: 503, headers: CACHE_HEADERS });
   }
@@ -1362,7 +1365,7 @@ export async function GET(request: NextRequest) {
   // so cache-busters are now ignored.
   const hit = encryptedCache.get(requestedProtocol);
   const removalGeneration = policy.allServersRemoved ? policy.removalGeneration : undefined;
-  if (hit && hit.jumpJump === includeJumpJump && hit.version === version && hit.expiresAt > now && hit.removalGeneration === removalGeneration) {
+  if (hit && hit.jumpJump === includeJumpJump && hit.lantern === includeLantern && hit.version === version && hit.expiresAt > now && hit.removalGeneration === removalGeneration) {
     return NextResponse.json(hit.payload, {
       headers: { ...CACHE_HEADERS, "x-database-provider": hit.provider },
     });
@@ -1373,16 +1376,17 @@ export async function GET(request: NextRequest) {
     const { encryptCatalogPayload } = await import("@/lib/client-catalog");
     // Enforce the live provider switch even if another instance still has a
     // shared compiled catalog cached. Empty disable is intentional removal.
-    const visible = servers.filter(server => !isJumpJumpServer(server));
+    const visible = servers.filter(server => !isJumpJumpServer(server) && !isLanternServer(server));
     const payload = encryptCatalogPayload({ servers: filterByProtocol(visible, requestedProtocol),
       jumpJumpEnabled: includeJumpJump,
-      allServersRemoved: visible.length === 0 && (includeJumpJump || servers.some(isJumpJumpServer) || (removalGeneration !== undefined && removalGeneration === generation)) });
+      lanternEnabled: includeLantern,
+      allServersRemoved: visible.length === 0 && (includeJumpJump || includeLantern || servers.some(s => isJumpJumpServer(s) || isLanternServer(s)) || (removalGeneration !== undefined && removalGeneration === generation)) });
 
-    encryptedCache.set(requestedProtocol, { version, payload, provider, expiresAt: now + 30_000, removalGeneration, jumpJump: includeJumpJump });
+    encryptedCache.set(requestedProtocol, { version, payload, provider, expiresAt: now + 30_000, removalGeneration, jumpJump: includeJumpJump, lantern: includeLantern });
     return NextResponse.json(payload, { headers: { ...CACHE_HEADERS, "x-database-provider": provider } });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to build server catalog";
-    if (hit && hit.jumpJump === includeJumpJump && hit.removalGeneration === removalGeneration && !hit.removalGeneration) {
+    if (hit && hit.jumpJump === includeJumpJump && hit.lantern === includeLantern && hit.removalGeneration === removalGeneration && !hit.removalGeneration) {
       console.warn("[API/servers] Serving cached catalog due to DB error:", message);
       return NextResponse.json(hit.payload, {
         headers: { ...CACHE_HEADERS, "x-database-provider": hit.provider || "cache" },
