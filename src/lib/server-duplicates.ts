@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 export type DuplicateCandidate = {
-  id?: string; name: string; protocol: string; host?: string; port?: number; rawConfig: string;
+  id?: string; name: string; protocol: string; host?: string; port?: number; isPremium?: boolean; rawConfig: string;
 };
 export type DuplicateMatch = { incoming: string; existing: string; kind: "duplicate" | "shared-endpoint" | "shared-host" | "shared-credential" };
 
@@ -74,6 +74,9 @@ export function findServerDuplicates(incoming: DuplicateCandidate[], existing: D
     const identity = serverIdentity(server);
     for (const other of indexed) {
       if (server.id && server.id === other.server.id) continue;
+      // Free and Premium are separate catalogs; an identical profile in the
+      // other tier is not a duplicate for this candidate.
+      if (Boolean(server.isPremium) !== Boolean(other.server.isPremium)) continue;
       if (identity.exact === other.identity.exact) {
         matches.push({ incoming: server.name, existing: other.server.name, kind: "duplicate" });
         continue;

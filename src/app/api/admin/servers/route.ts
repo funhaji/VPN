@@ -52,6 +52,25 @@ const normalizeEndpoint = (
   return { host, port };
 };
 
+async function findTierChangeDuplicates(ids: string[], isPremium: boolean) {
+  const candidates = [];
+  for (const id of new Set(ids.filter(value => /^[0-9a-f-]{36}$/i.test(value)).map(value => value.toLowerCase()))) {
+    const server = await getServer(id);
+    if (!server || Boolean(server.isPremium) === isPremium) continue;
+    candidates.push({
+      id: server.id,
+      name: server.name,
+      protocol: server.protocol,
+      host: server.host,
+      port: server.port,
+      isPremium,
+      rawConfig: decryptConfig(server.encryptedConfig),
+    });
+  }
+  if (!candidates.length) return [];
+  return checkServerDuplicates(candidates, candidates.map(candidate => candidate.id));
+}
+
 export async function GET(request: NextRequest) {
   if (!limitRequest(request)) {
     return NextResponse.json({ error: "Too many requests" }, { status: 429 });
@@ -240,6 +259,17 @@ export async function PATCH(request: NextRequest) {
         return NextResponse.json({ error: "Select at least one server" }, { status: 400 });
       }
       const isPremium = (payload as { isPremium?: unknown }).isPremium === true;
+      const duplicates = await findTierChangeDuplicates(
+        payload.ids.filter((id): id is string => typeof id === "string"), isPremium,
+      );
+      const exact = duplicates.filter(match => match.kind === "duplicate");
+      if (exact.length) {
+        const tier = isPremium ? "Premium" : "Free";
+        return NextResponse.json({
+          error: `Cannot make ${tier}: duplicate server${exact.length === 1 ? "" : "s"} in the ${tier} tier (${exact.slice(0, 10).map(match => `${match.incoming} matches ${match.existing}`).join("; ")})`,
+          duplicates,
+        }, { status: 409 });
+      }
       let updated = 0;
       for (const rawId of payload.ids) {
         if (typeof rawId !== "string" || !/^[0-9a-f-]{36}$/i.test(rawId)) continue;

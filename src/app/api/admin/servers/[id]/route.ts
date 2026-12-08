@@ -80,12 +80,13 @@ export async function PATCH(
     }
 
     const data = parsed.data;
-    if (data.rawConfig !== undefined || data.host !== undefined || data.port !== undefined || data.protocol !== undefined) {
+    if (data.rawConfig !== undefined || data.host !== undefined || data.port !== undefined || data.protocol !== undefined || data.isPremium !== undefined) {
       const current = await getServer(id);
       if (!current) return NextResponse.json({ error: "Not found" }, { status: 404 });
       const matches = await checkServerDuplicates([{
         id, name: data.name ?? current.name, protocol: data.protocol ?? current.protocol,
         host: data.host ?? current.host, port: data.port ?? current.port,
+        isPremium: data.isPremium ?? current.isPremium,
         rawConfig: data.rawConfig ?? decryptConfig(current.encryptedConfig),
       }], [id]);
       const duplicate = matches.find(match => match.kind === "duplicate");
