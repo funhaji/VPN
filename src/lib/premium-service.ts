@@ -251,6 +251,39 @@ export async function premiumLease(deviceHash: string, serverId: string) {
     remainingBytes: Math.max(0, current.trafficLimit - current.usedBytes) };
 }
 
+/** Bounded, authenticated ping preparation. Connection leases stay one-at-a-time. */
+export async function premiumPingLeases(deviceHash: string, serverIds: string[]) {
+  if (!Array.isArray(serverIds) || serverIds.length < 1 || serverIds.length > 64 ||
+    new Set(serverIds).size !== serverIds.length || serverIds.some(id => typeof id !== "string" ||
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id))) {
+    throw new PremiumError("Invalid servers", 400, "bad_payload");
+  }
+  const account = await premiumAccount(deviceHash);
+  if (!account.active) throw new PremiumError("Premium no longer active", 403);
+  const results: { serverId: string; lease?: Awaited<ReturnType<typeof premiumLease>>; status?: number; code?: string }[] = [];
+  let cursor = 0;
+  let fatal: unknown;
+  await Promise.all(Array.from({ length: Math.min(4, serverIds.length) }, async () => {
+    while (!fatal && cursor < serverIds.length) {
+      const serverId = serverIds[cursor++];
+      try { results.push({ serverId, lease: await premiumLease(deviceHash, serverId) }); }
+      catch (error) {
+        // Only per-profile failures are partial successes. Auth, DB and revocation
+        // failures reject the whole response rather than releasing prepared secrets.
+        if (!(error instanceof PremiumError) || ![404, 422].includes(error.status) && error.code !== "invalid_profile") {
+          fatal = error;
+          return;
+        }
+        results.push({ serverId, status: error.status, code: error.code });
+      }
+    }
+  }));
+  if (fatal) throw fatal;
+  const current = await premiumAccount(deviceHash);
+  if (!current.active || current.reference !== account.reference) throw new PremiumError("Premium no longer active", 403);
+  return { results };
+}
+
 // Cumulative app-reported tunnel bytes, NOT provider-authoritative billing.
 // Per-session high-water marks make retries idempotent; the subscription row
 // serializes concurrent devices so increments cannot overwrite each other.

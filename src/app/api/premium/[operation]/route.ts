@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { authenticatePremium, digest, premiumRateLimit, PremiumError } from "@/lib/premium-proof";
 import { ensurePremiumSchema } from "@/lib/premium-db";
-import { logoutPremium, premiumAccount, premiumLease, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
+import { logoutPremium, premiumAccount, premiumLease, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
 import { blockPremiumRequest, enforcePremiumAccess, premiumSourceIp } from "@/lib/premium-access";
 
@@ -48,10 +48,14 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
       await premiumRateLimit(`redeem:${deviceHash}`, 8);
       return Response.json(await redeemPremium(deviceHash, typeof data.key === "string" ? data.key.trim().toUpperCase() : "", operation === "trial"), { headers });
     }
-    if (operation === "lease") {
+    if (operation === "lease" || operation === "ping-leases") {
       if (!(await premiumAccount(deviceHash)).active) {
         await blockPremiumRequest(request, "Premium credential request without an active bound subscription");
         throw new PremiumError("Premium access blocked", 403, "access_blocked");
+      }
+      if (operation === "ping-leases") {
+        await premiumRateLimit(`ping-leases:${deviceHash}`, 8);
+        return Response.json(await premiumPingLeases(deviceHash, data.serverIds), { headers });
       }
       if (typeof data.serverId !== "string" || !/^[a-f0-9-]{36}$/.test(data.serverId)) throw new PremiumError("Invalid server", 400, "bad_payload");
       return Response.json(await premiumLease(deviceHash, data.serverId), { headers });
