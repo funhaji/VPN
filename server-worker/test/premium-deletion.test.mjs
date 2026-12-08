@@ -80,3 +80,48 @@ test("main server Premium visibility toggle composes with selection, category an
   assert.match(dashboard, /const currentServersPage = Math\.min\(serversPage, totalFilteredPages - 1\)/);
   assert.match(dashboard, /filteredServers\.slice\(currentServersPage \* PAGE_SIZE, \(currentServersPage \+ 1\) \* PAGE_SIZE\)/);
 });
+
+test("bulk Premium promotion only sends selected visible Free servers", async () => {
+  const dashboard = await readFile(new URL("../../src/components/admin-dashboard.tsx", import.meta.url), "utf8");
+  const begin = dashboard.indexOf("const bulkMakePremium = useCallback(async () => {");
+  const bodyStart = begin + "const bulkMakePremium = useCallback(async () => {".length;
+  const bodyEnd = dashboard.indexOf("\n  }, [api, filteredServers, load, selectedServerIds]);", bodyStart);
+  assert.ok(begin >= 0 && bodyStart > begin && bodyEnd > bodyStart);
+  const implementation = `return async () => {${dashboard.slice(bodyStart, bodyEnd).replace("api<{ updated: number }>", "api")}};`;
+  const rows = [
+    { id: "free-visible", isPremium: false },
+    { id: "premium-visible", isPremium: true },
+  ];
+  let sent;
+  let busy;
+  let message;
+  let reloads = 0;
+  const setters = {
+    setBusy: value => { busy = value; }, setMsg: value => { message = value; },
+    setSelectedServerIds: update => { const next = update(new Set(["free-visible", "premium-visible", "hidden-free"])); assert.deepEqual([...next], ["premium-visible", "hidden-free"]); },
+  };
+  const make = new Function("filteredServers", "selectedServerIds", "window", "setBusy", "setMsg", "setSelectedServerIds", "api", "load", implementation);
+  const handler = make(rows, new Set(["free-visible", "premium-visible", "hidden-free"]), { confirm: () => true },
+    setters.setBusy, setters.setMsg, setters.setSelectedServerIds,
+    async (_path, init) => { sent = JSON.parse(init.body); return { updated: sent.ids.length }; },
+    async () => { reloads++; });
+  await handler();
+  assert.deepEqual(sent, { action: "set-premium", ids: ["free-visible"], isPremium: true });
+  assert.equal(reloads, 1);
+  assert.equal(busy, false);
+  assert.equal(message.text, "Made 1 server Premium");
+  assert.match(dashboard, /★ Make Premium \(\{selectedFreeCount\}\)/);
+
+  let called = false;
+  const canceled = make(rows, new Set(["free-visible"]), { confirm: () => false }, () => {}, () => {}, () => {},
+    async () => { called = true; }, async () => {});
+  await canceled();
+  assert.equal(called, false);
+});
+
+test("server frame toggles selection outside controls and supports keyboard activation", async () => {
+  const dashboard = await readFile(new URL("../../src/components/admin-dashboard.tsx", import.meta.url), "utf8");
+  assert.match(dashboard, /event\.target\.closest\('button,input,select,textarea,a,\[role="button"\]'\)/);
+  assert.match(dashboard, /event\.target !== event\.currentTarget \|\| \(event\.key !== "Enter" && event\.key !== " "\)/);
+  assert.match(dashboard, /aria-label=\{`Server \$\{server\.name\}; press Enter or Space to select`\}/);
+});

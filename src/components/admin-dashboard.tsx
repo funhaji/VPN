@@ -1397,6 +1397,11 @@ export function AdminDashboard() {
     [filteredServers, selectedServerIds],
   );
 
+  const selectedFreeCount = useMemo(
+    () => filteredServers.filter((server) => selectedServerIds.has(server.id) && !server.isPremium).length,
+    [filteredServers, selectedServerIds],
+  );
+
   const toggleAllFilteredServers = useCallback((checked: boolean) => {
     setSelectedServerIds((current) => {
       const next = new Set(current);
@@ -1445,6 +1450,34 @@ export function AdminDashboard() {
       await load();
     } catch (error) {
       setMsg({ ok: false, text: error instanceof Error ? error.message : "Failed to update servers" });
+    } finally {
+      setBusy(false);
+    }
+  }, [api, filteredServers, load, selectedServerIds]);
+
+  const bulkMakePremium = useCallback(async () => {
+    const ids = filteredServers
+      .filter(server => selectedServerIds.has(server.id) && !server.isPremium)
+      .map(server => server.id);
+    if (ids.length === 0) return;
+    if (!window.confirm(`Make ${ids.length} selected server${ids.length === 1 ? "" : "s"} Premium? They will no longer be available to Free users.`)) return;
+
+    setBusy(true);
+    setMsg(null);
+    try {
+      const result = await api<{ updated: number }>('/api/admin/servers', {
+        method: 'PATCH',
+        body: JSON.stringify({ action: 'set-premium', ids, isPremium: true }),
+      });
+      setSelectedServerIds(current => {
+        const next = new Set(current);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      setMsg({ ok: true, text: `Made ${result.updated} server${result.updated === 1 ? "" : "s"} Premium` });
+      await load();
+    } catch (error) {
+      setMsg({ ok: false, text: error instanceof Error ? error.message : "Failed to make servers Premium" });
     } finally {
       setBusy(false);
     }
@@ -4283,6 +4316,15 @@ or
                       >
                         Disable ({selectedFilteredCount})
                       </button>
+                      {selectedFreeCount > 0 ? <button
+                        type="button"
+                        onClick={() => void bulkMakePremium()}
+                        disabled={busy}
+                        className="flex-shrink-0 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                        title="Promote the selected Free servers to Premium."
+                      >
+                        ★ Make Premium ({selectedFreeCount})
+                      </button> : null}
                       <button
                         type="button"
                         onClick={() => void bulkDeleteSelected()}
@@ -4533,7 +4575,20 @@ or
                     return "bg-zinc-800 text-zinc-400";
                   })();
                   return (
-                  <div key={server.id} className={`${styles.serverRow} group relative min-w-0 max-w-full overflow-hidden rounded-xl border py-3 pl-4 pr-3 transition ${
+                  <div key={server.id}
+                    role="group"
+                    tabIndex={0}
+                    aria-label={`Server ${server.name}; press Enter or Space to select`}
+                    onClick={event => {
+                      if (event.target instanceof Element && event.target.closest('button,input,select,textarea,a,[role="button"]')) return;
+                      toggleServerSelection(server.id, !selectedServerIds.has(server.id));
+                    }}
+                    onKeyDown={event => {
+                      if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+                      event.preventDefault();
+                      toggleServerSelection(server.id, !selectedServerIds.has(server.id));
+                    }}
+                    className={`${styles.serverRow} group relative min-w-0 max-w-full cursor-pointer overflow-hidden rounded-xl border py-3 pl-4 pr-3 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-400 ${
                     selectedServerIds.has(server.id)
                       ? "border-cyan-500/40 bg-cyan-500/[0.06]"
                       : "border-white/5 bg-white/[0.025] hover:border-white/10 hover:bg-white/[0.045]"
