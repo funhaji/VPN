@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { authenticatePremium, digest, premiumRateLimit, PremiumError } from "@/lib/premium-proof";
 import { ensurePremiumSchema } from "@/lib/premium-db";
-import { logoutPremium, premiumAccount, premiumLease, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
+import { logoutPremium, premiumAccount, premiumLease, premiumPingCatalog, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
 import { blockPremiumRequest, enforcePremiumAccess, premiumSourceIp } from "@/lib/premium-access";
 
@@ -47,6 +47,15 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
       if (operation === "redeem" && (typeof data.key !== "string" || !data.key.trim())) throw new PremiumError("Missing subscription key", 403, "bad_payload");
       await premiumRateLimit(`redeem:${deviceHash}`, 8);
       return Response.json(await redeemPremium(deviceHash, typeof data.key === "string" ? data.key.trim().toUpperCase() : "", operation === "trial"), { headers });
+    }
+    if (operation === "ping-catalog") {
+      await premiumRateLimit(`ping-leases:${deviceHash}`, 8);
+      try { return Response.json(await premiumPingCatalog(deviceHash, data.after), { headers }); }
+      catch (error) {
+        if (!(error instanceof PremiumError) || error.code !== "inactive_binding") throw error;
+        await blockPremiumRequest(request, "Premium credential request without an active bound subscription");
+        throw new PremiumError("Premium access blocked", 403, "access_blocked");
+      }
     }
     if (operation === "lease" || operation === "ping-leases") {
       if (!(await premiumAccount(deviceHash)).active) {

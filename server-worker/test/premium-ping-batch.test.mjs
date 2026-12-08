@@ -2,55 +2,105 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
+import { randomUUID } from "node:crypto";
 
 const source = await readFile(new URL("../../src/lib/premium-service.ts", import.meta.url), "utf8");
-const body = source.match(/export async function premiumPingLeases\(deviceHash: string, serverIds: string\[\]\) \{([\s\S]*?)\n\}/)?.[1];
-assert.ok(body);
-const js = stripTypeScriptTypes(`async function run() {${body}\n}`).replace(/^async function run\(\) \{/, "").replace(/\}\s*$/, "");
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const run = new AsyncFunction("premiumAccount", "premiumLease", "PremiumError", "deviceHash", "serverIds", js);
-class PremiumError extends Error { constructor(message, status, code) { super(message); this.status = status; this.code = code; } }
-const ids = n => Array.from({ length: n }, (_, i) => `12345678-1234-1234-1234-${String(i).padStart(12, "0")}`);
-const account = async () => ({ active: true, reference: "sub" });
+const functions = stripTypeScriptTypes(source.slice(source.indexOf("export async function premiumPingLeases"),
+  source.indexOf("// Cumulative app-reported tunnel bytes")).replaceAll("export ", ""));
+class PremiumError extends Error { constructor(message, status, code) { super(message); Object.assign(this, { status, code }); } }
+function fixture(count, failure) {
+  const rows = Array.from({ length: count }, () => ({ id: randomUUID(), name: "test", country: "DE", config_json: '"fixture"' })).sort((a, b) => a.id.localeCompare(b.id));
+  const queries = [];
+  const sql = (strings, ...args) => {
+    if (!strings.raw) return strings; // postgres.js IN-list builder
+    const query = strings.join("?");
+    queries.push(query);
+    if (query.includes("AS subscription_id")) return failure === "inactive" ? [] : [{ subscription_id: "sub" }];
+    if (query.includes("SELECT active_subscription")) return failure === "inactive" ? [] : [{ active_subscription: failure === "rebound" ? "other" : "sub" }];
+    if (query.includes("FROM premium_subscriptions")) return failure === "revoked" ? [] : [{ expires_at: new Date(Date.now() + 60_000), traffic_limit: 10, used_bytes: 1 }];
+    if (query.includes("FROM premium_servers")) {
+      if (failure === "disabled" && query.includes("FOR SHARE")) return [];
+      return query.includes("id >") ? rows.filter(row => row.id > args[0]).slice(0, 2049) : rows;
+    }
+    if (query.includes("INSERT INTO premium_usage_sessions")) { assert.equal(args[2].length, rows.length); return []; }
+    assert.fail(query);
+  };
+  sql.begin = fn => fn(sql);
+  sql.json = rows => rows;
+  const api = new Function("premiumDb", "PremiumError", "randomUUID", "decryptConfig", "detectProfileMetadata", "buildRuntimeProfile",
+    `${functions};return { premiumPingLeases, premiumPingCatalog };`)(() => sql, PremiumError, randomUUID, x => x, rawConfig => ({ rawConfig, protocol: "vless" }),
+      () => ({ supported: true, engine: "xray", outbound: { type: "vless" } }));
+  return { ...api, rows, queries };
+}
 
-test("batch rejects oversized, duplicate and malformed IDs before credential work", async () => {
-  for (const input of [[], ids(65), [ids(1)[0], ids(1)[0]], ["bad"], null]) {
-    await assert.rejects(run(assert.fail, assert.fail, PremiumError, "device", input), e => e.status === 400);
+test("legacy batch validates inputs and preserves individual accounted lease responses in six statements", async () => {
+  const f = fixture(64);
+  const ids = f.rows.map(row => row.id);
+  for (const input of [[], [...ids, randomUUID()], [ids[0], ids[0]], ["bad"], null])
+    await assert.rejects(f.premiumPingLeases("device", input), e => e.status === 400);
+  assert.equal(f.queries.length, 0);
+  const { results } = await f.premiumPingLeases("device", ids);
+  assert.deepEqual(results.map(row => row.serverId), ids);
+  assert.equal(new Set(results.map(row => row.lease.id)).size, 64);
+  assert.ok(results.every(row => row.lease.rawConfig === "fixture" && row.lease.leaseRemainingMs > 0));
+  assert.equal(f.queries.length, 6);
+});
+test("legacy issuance rejects rebinding, revocation or disabled prepared targets", async () => {
+  for (const failure of ["inactive", "rebound", "revoked", "disabled"]) {
+    const f = fixture(3, failure);
+    await assert.rejects(f.premiumPingLeases("device", f.rows.map(row => row.id)), PremiumError);
+    assert.ok(!f.queries.some(q => q.includes("INSERT")));
   }
 });
-test("batch bounds concurrent lease work and isolates invalid profiles", async () => {
-  let active = 0, peak = 0;
-  const input = ids(12);
-  const result = await run(account, async (device, id) => {
-    assert.equal(device, "device");
-    peak = Math.max(peak, ++active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
-    if (id === input[0]) throw new PremiumError("unsupported", 422, "unsupported_profile");
-    return { id: "lease", secret: "synthetic" };
-  }, PremiumError, "device", input);
-  assert.equal(peak, 4);
-  assert.equal(result.results.length, 12);
-  assert.equal(result.results.find(row => row.serverId === input[0]).status, 422);
-  assert.equal(result.results.filter(row => row.lease).length, 11);
+test("probe catalog has constant query count, compact rows, no session writes, and bounded response", async () => {
+  for (const count of [0, 64, 130]) {
+    const f = fixture(count);
+    if (count) f.rows[0].config_json = "invalid";
+    const { servers, remainingMs } = await f.premiumPingCatalog("device");
+    assert.equal(servers.length, count);
+    assert.ok(remainingMs > 0 && remainingMs <= 60_000);
+    if (count) { assert.equal(servers[0].probe, null); assert.deepEqual(Object.keys(servers[1]), ["id", "name", "country", "probe"]); }
+    assert.equal(f.queries.length, 3);
+    assert.ok(f.queries.every(q => q.includes("FOR SHARE")));
+  }
+  const oversized = fixture(2049);
+  const first = await oversized.premiumPingCatalog("device");
+  assert.equal(first.servers.length, 2048);
+  assert.equal(first.next, first.servers.at(-1).id);
+  const last = await oversized.premiumPingCatalog("device", first.next);
+  assert.deepEqual(last.servers.map(row => row.id), [oversized.rows.at(-1).id]);
+  assert.equal(last.next, null);
+  const wide = fixture(2);
+  wide.rows[1].name = "w".repeat(4_000_000);
+  assert.equal((await wide.premiumPingCatalog("device")).next, wide.rows[0].id);
+  await assert.rejects(wide.premiumPingCatalog("device", wide.rows[0].id), e => e.status === 413);
+  for (const failure of ["inactive", "revoked"]) {
+    const f = fixture(2, failure);
+    await assert.rejects(f.premiumPingCatalog("device"), e => e.status === 403);
+    assert.ok(!f.queries.some(q => q.includes("FROM premium_servers")));
+  }
 });
-test("entitlement expiry, rebinding and fatal preparation failures never return credentials", async () => {
-  await assert.rejects(run(async () => ({ active: false }), assert.fail, PremiumError, "device", ids(1)), e => e.status === 403);
-  let checks = 0;
-  await assert.rejects(run(async () => ({ active: true, reference: ++checks === 1 ? "old" : "new" }), async () => ({ id: "lease" }), PremiumError, "device", ids(3)), e => e.status === 403);
-  let pending = 0;
-  await assert.rejects(run(account, async () => {
-    pending++;
-    await new Promise(resolve => setImmediate(resolve));
-    pending--;
-    throw new PremiumError("revoked", 403);
-  }, PremiumError, "device", ids(12)), e => e.status === 403);
-  assert.equal(pending, 0, "drain outstanding preparation before returning");
+test("catalog validates cursors before database access and counts UTF-8 response bytes", async () => {
+  const f = fixture(2);
+  for (const after of [null, "", "not-a-uuid", {}, 12])
+    await assert.rejects(f.premiumPingCatalog("device", after), e => e.status === 400);
+  assert.equal(f.queries.length, 0);
+  f.rows[0].name = "🌐".repeat(550_000);
+  f.rows[1].name = f.rows[0].name;
+  const first = await f.premiumPingCatalog("device");
+  assert.equal(first.servers.length, 1);
+  assert.equal(first.next, f.rows[0].id);
+  assert.ok(Buffer.byteLength(JSON.stringify(first)) < 4_000_000);
+  const last = await f.premiumPingCatalog("device", first.next);
+  assert.equal(last.servers.length, 1);
+  assert.equal(last.next, null);
 });
-test("batch endpoint retains signed authentication, entitlement and dedicated request limiting", async () => {
+test("both batch operations run after authentication with shared rate limiting and no-store responses", async () => {
   const route = await readFile(new URL("../../src/app/api/premium/[operation]/route.ts", import.meta.url), "utf8");
-  assert.ok(route.indexOf("authenticatePremium(request") < route.indexOf('if (operation === "ping-leases")'));
-  assert.match(route, /premiumRateLimit\(`ping-leases:\$\{deviceHash\}`, 8\)/);
-  assert.match(route, /premiumPingLeases\(deviceHash, data.serverIds\)/);
+  for (const op of ["ping-catalog", "ping-leases"]) {
+    const branch = route.indexOf(`if (operation === "${op}")`);
+    assert.ok(branch > route.indexOf("await authenticatePremium(request"));
+    assert.match(route.slice(branch, branch + 200), /premiumRateLimit\(`ping-leases:\$\{deviceHash\}`, 8\)/);
+  }
   assert.match(route, /"Cache-Control": "no-store, private"/);
 });

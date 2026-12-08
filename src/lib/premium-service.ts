@@ -258,30 +258,128 @@ export async function premiumPingLeases(deviceHash: string, serverIds: string[])
       !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id))) {
     throw new PremiumError("Invalid servers", 400, "bad_payload");
   }
-  const account = await premiumAccount(deviceHash);
-  if (!account.active) throw new PremiumError("Premium no longer active", 403);
-  const results: { serverId: string; lease?: Awaited<ReturnType<typeof premiumLease>>; status?: number; code?: string }[] = [];
-  let cursor = 0;
-  let fatal: unknown;
-  await Promise.all(Array.from({ length: Math.min(4, serverIds.length) }, async () => {
-    while (!fatal && cursor < serverIds.length) {
-      const serverId = serverIds[cursor++];
-      try { results.push({ serverId, lease: await premiumLease(deviceHash, serverId) }); }
-      catch (error) {
-        // Only per-profile failures are partial successes. Auth, DB and revocation
-        // failures reject the whole response rather than releasing prepared secrets.
-        if (!(error instanceof PremiumError) || ![404, 422].includes(error.status) && error.code !== "invalid_profile") {
-          fatal = error;
-          return;
-        }
-        results.push({ serverId, status: error.status, code: error.code });
-      }
+  const sql = premiumDb();
+  // One authoritative snapshot, not two full account reads per server. The
+  // subscription ID comes only from the authenticated device's current binding.
+  const [initial] = await sql`SELECT d.active_subscription AS subscription_id
+    FROM premium_devices d JOIN premium_subscriptions s ON s.id = d.active_subscription
+    WHERE d.device_hash = ${deviceHash} AND d.blocked_at IS NULL AND s.revoked_at IS NULL
+      AND s.expires_at > NOW() AND s.used_bytes < s.traffic_limit`;
+  if (!initial) throw new PremiumError("Premium no longer active", 403);
+  const servers = await sql`SELECT id, config_json FROM premium_servers
+    WHERE id IN ${sql(serverIds)} AND enabled = TRUE`;
+  const byId = new Map(servers.map(server => [String(server.id), server]));
+  const options = { mux: false, fragment: false, sniffing: true, allowInsecure: false, extra: {} };
+  const prepared: { serverId: string; id: string; rawConfig: string; runtimeProfile: Record<string, unknown> }[] = [];
+  const failures = new Map<string, { serverId: string; status: number; code: string }>();
+  // All local decryption/profile work happens outside the short locking transaction.
+  for (const serverId of serverIds) {
+    const server = byId.get(serverId);
+    if (!server) {
+      failures.set(serverId, { serverId, status: 404, code: "server_unavailable" });
+      continue;
     }
-  }));
-  if (fatal) throw fatal;
-  const current = await premiumAccount(deviceHash);
-  if (!current.active || current.reference !== account.reference) throw new PremiumError("Premium no longer active", 403);
-  return { results };
+    let rawConfig: string;
+    let runtimeProfile: Record<string, unknown>;
+    try {
+      const profile = detectProfileMetadata(decryptConfig(JSON.parse(server.config_json)));
+      rawConfig = profile.rawConfig;
+      runtimeProfile = buildRuntimeProfile({ protocol: profile.protocol, options }, rawConfig);
+    } catch {
+      failures.set(serverId, { serverId, status: 503, code: "invalid_profile" });
+      continue;
+    }
+    if (runtimeProfile.supported !== true || !runtimeProfile.outbound || typeof runtimeProfile.outbound !== "object" ||
+      Array.isArray(runtimeProfile.outbound) || !["xray", "xray-core", "sing-box", "xray-jumpjump"].includes(String(runtimeProfile.engine))) {
+      failures.set(serverId, { serverId, status: 422, code: "unsupported_profile" });
+      continue;
+    }
+    prepared.push({ serverId, id: randomUUID(), rawConfig, runtimeProfile });
+  }
+  return sql.begin(async tx => {
+    // Hold shared locks until all session rows commit. Concurrent logout, block,
+    // revocation, quota changes or server edits cannot slip between this check
+    // and credential issuance. Use the same device -> subscription lock order
+    // as the existing accounting/admin paths.
+    const [binding] = await tx`SELECT active_subscription FROM premium_devices
+      WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR SHARE`;
+    if (binding?.active_subscription !== initial.subscription_id) throw new PremiumError("Premium no longer active", 403);
+    const [current] = await tx`SELECT expires_at, traffic_limit, used_bytes FROM premium_subscriptions
+      WHERE id = ${initial.subscription_id} AND revoked_at IS NULL
+        AND expires_at > NOW() AND used_bytes < traffic_limit FOR SHARE`;
+    if (!current) throw new PremiumError("Premium no longer active", 403);
+    if (prepared.length) {
+      const ids = prepared.map(server => server.serverId);
+      const enabled = await tx`SELECT id, config_json FROM premium_servers
+        WHERE id IN ${tx(ids)} AND enabled = TRUE ORDER BY id FOR SHARE`;
+      const latest = new Map(enabled.map(server => [String(server.id), server]));
+      if (prepared.some(server => latest.get(server.serverId)?.config_json !== byId.get(server.serverId)?.config_json)) {
+        throw new PremiumError("Server changed or is no longer available. Refresh and retry.", 409, "server_changed");
+      }
+      // Only session identifiers go into this JSON parameter, never credentials.
+      const sessions = prepared.map(server => ({ id: server.id, server_id: server.serverId }));
+      await tx`INSERT INTO premium_usage_sessions(id, device_hash, subscription_id, server_id)
+        SELECT x.id::uuid, ${deviceHash}, ${initial.subscription_id}::uuid, x.server_id::uuid
+        FROM jsonb_to_recordset(${tx.json(sessions)}) AS x(id text, server_id text)`;
+    }
+    const expiresAt = new Date(current.expires_at).toISOString();
+    const serverNow = Date.now();
+    const subscriptionRemainingMs = Math.max(0, Date.parse(expiresAt) - serverNow);
+    const leaseRemainingMs = Math.min(5 * 60_000, subscriptionRemainingMs);
+    if (!Number.isFinite(leaseRemainingMs) || leaseRemainingMs <= 0) throw new PremiumError("Premium no longer active", 403);
+    const preparedById = new Map(prepared.map(server => [server.serverId, server]));
+    return { results: serverIds.map(serverId => {
+      const server = preparedById.get(serverId);
+      if (!server) return failures.get(serverId)!;
+      return { serverId, lease: { id: server.id, rawConfig: server.rawConfig, runtimeProfile: server.runtimeProfile, options,
+        expiresAt: new Date(serverNow + leaseRemainingMs).toISOString(), leaseRemainingMs,
+        subscriptionExpiresAt: expiresAt, subscriptionRemainingMs,
+        remainingBytes: Math.max(0, Number(current.traffic_limit) - Number(current.used_bytes)) } };
+    }) };
+  });
+}
+
+/** Probe credentials only: one catalog read, no per-server accounting writes. */
+export async function premiumPingCatalog(deviceHash: string, after?: string) {
+  if (after !== undefined && (typeof after !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(after))) {
+    throw new PremiumError("Invalid catalog cursor", 400);
+  }
+  return premiumDb().begin(async tx => {
+    const [binding] = await tx`SELECT active_subscription FROM premium_devices
+      WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR SHARE`;
+    if (!binding?.active_subscription) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
+    const [sub] = await tx`SELECT expires_at FROM premium_subscriptions WHERE id = ${binding.active_subscription}
+      AND revoked_at IS NULL AND expires_at > NOW() AND used_bytes < traffic_limit FOR SHARE`;
+    if (!sub) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
+    const rows = await tx`SELECT id, name, country, config_json FROM premium_servers
+      WHERE enabled = TRUE AND id > ${after ?? '00000000-0000-0000-0000-000000000000'}::uuid ORDER BY id LIMIT 2049 FOR SHARE`;
+    const tooLarge = () => new PremiumError("Premium probe catalog exceeds the single-response limit", 413, "catalog_too_large");
+    let bytes = 128;
+    const servers = [];
+    for (const row of rows.slice(0, 2048)) {
+      const server = { id: row.id, name: row.name, country: row.country };
+      let probe;
+      try {
+        const profile = detectProfileMetadata(decryptConfig(JSON.parse(row.config_json)));
+        const options = { mux: false, fragment: false, sniffing: true, allowInsecure: false, extra: {} };
+        const runtime = buildRuntimeProfile({ protocol: profile.protocol, options }, profile.rawConfig);
+        if (runtime.supported && ["xray", "xray-core", "sing-box", "xray-jumpjump"].includes(String(runtime.engine)) &&
+            runtime.outbound && typeof runtime.outbound === "object" && !Array.isArray(runtime.outbound)) {
+          probe = { engine: runtime.engine, outbound: runtime.outbound };
+        }
+      } catch { /* One malformed provider profile is unavailable; other rows remain usable. */ }
+      const entry = { ...server, probe: probe ?? null };
+      bytes += Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (bytes > 4_000_000) {
+        if (!servers.length) throw tooLarge();
+        break;
+      }
+      servers.push(entry);
+    }
+    const remainingMs = Math.min(300_000, new Date(sub.expires_at).getTime() - Date.now());
+    if (!(remainingMs > 0)) throw new PremiumError("Premium no longer active", 403);
+    return { servers, remainingMs, next: servers.length < rows.length ? servers[servers.length - 1].id : null };
+  });
 }
 
 // Cumulative app-reported tunnel bytes, NOT provider-authoritative billing.
