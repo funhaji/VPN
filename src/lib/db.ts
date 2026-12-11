@@ -600,10 +600,10 @@ export const listServers = async (enabledOnly: boolean, freeOnly = false): Promi
   await migrateLegacyEncryption();
   const rows = (enabledOnly
     ? await queryRead`
-      SELECT * FROM vpn_servers WHERE is_enabled = TRUE ORDER BY sort_order ASC, created_at DESC
+      SELECT * FROM vpn_servers WHERE is_enabled = TRUE ORDER BY sort_order ASC, created_at DESC, id ASC
     `
     : await queryRead`
-      SELECT * FROM vpn_servers ORDER BY sort_order ASC, created_at DESC
+      SELECT * FROM vpn_servers ORDER BY sort_order ASC, created_at DESC, id ASC
     `) as DatabaseServer[];
   const mapped = rows.map((row) => mapServer(row));
   return freeOnly ? mapped.filter((server) => !server.isPremium) : mapped;
@@ -684,16 +684,8 @@ export const createServer = async (input: {
   sortOrder?: number;
 }): Promise<void> => {
   if (input.sortOrder === undefined) {
-    await queryWrite`
-      WITH ranked AS (
-        SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order ASC, created_at DESC) - 1 AS new_rank
-        FROM vpn_servers
-      )
-      UPDATE vpn_servers AS s
-      SET sort_order = ranked.new_rank + 1
-      FROM ranked
-      WHERE s.id = ranked.id;
-    `;
+    await createServers([input]);
+    return;
   }
 
   await queryWrite`
@@ -735,38 +727,36 @@ export const createServers = async (
 ): Promise<void> => {
   if (items.length === 0) return;
 
+  const rows = items.map((item, offset) => ({
+    id: item.id,
+    name: item.name,
+    protocol: item.protocol,
+    host: item.host,
+    port: item.port,
+    country: item.country,
+    is_enabled: item.isEnabled,
+    is_premium: item.isPremium ?? false,
+    options_json: JSON.stringify(item.options),
+    config_cipher: item.encryptedConfig.cipherText,
+    config_salt: item.encryptedConfig.salt ?? null,
+    config_iv: item.encryptedConfig.iv,
+    config_tag: item.encryptedConfig.authTag,
+    config_version: item.encryptedConfig.version ?? 2,
+    sort_order: offset,
+  }));
+  // Reserve a range and insert in one statement: failed imports cannot leave
+  // shifted rows or a consumed range; concurrent imports reserve separate ranges.
   await queryWrite`
-    WITH ranked AS (
-      SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order ASC, created_at DESC) - 1 AS new_rank
-      FROM vpn_servers
-    )
-    UPDATE vpn_servers AS s
-    SET sort_order = ranked.new_rank + ${items.length}
-    FROM ranked
-    WHERE s.id = ranked.id;
-  `;
-
-  const BATCH_SIZE = 100;
-  for (let index = 0; index < items.length; index += BATCH_SIZE) {
-    const chunk = items.slice(index, index + BATCH_SIZE);
-    const rows = chunk.map((item, offset) => ({
-      id: item.id,
-      name: item.name,
-      protocol: item.protocol,
-      host: item.host,
-      port: item.port,
-      country: item.country,
-      is_enabled: item.isEnabled,
-      is_premium: item.isPremium ?? false,
-      options_json: JSON.stringify(item.options),
-      config_cipher: item.encryptedConfig.cipherText,
-      config_salt: item.encryptedConfig.salt ?? null,
-      config_iv: item.encryptedConfig.iv,
-      config_tag: item.encryptedConfig.authTag,
-      config_version: item.encryptedConfig.version ?? 2,
-      sort_order: index + offset,
-    }));
-    await queryWrite`
+      WITH allocation AS (
+        INSERT INTO app_settings(key, value)
+        SELECT '_server_order_cursor', (COALESCE(MAX(sort_order), -1) + ${items.length})::text
+        FROM vpn_servers
+        ON CONFLICT (key) DO UPDATE
+        SET value = (GREATEST(app_settings.value::bigint,
+          (SELECT COALESCE(MAX(sort_order), -1) FROM vpn_servers)) + ${items.length})::text,
+          updated_at = NOW()
+        RETURNING value::bigint - ${items.length} + 1 AS first_order
+      )
       INSERT INTO vpn_servers (
         id, name, protocol, host, port, country, is_enabled, is_premium, options_json,
         config_cipher, config_salt, config_iv, config_tag, config_version, sort_order
@@ -786,7 +776,7 @@ export const createServers = async (
         config_iv,
         config_tag,
         config_version,
-        sort_order
+        (allocation.first_order + x.sort_order)::int
       FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS x(
         id text,
         name text,
@@ -803,9 +793,8 @@ export const createServers = async (
         config_tag text,
         config_version int,
         sort_order int
-      );
-    `;
-  }
+      ) CROSS JOIN allocation;
+  `;
 };
 
 export const replaceServers = async (

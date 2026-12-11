@@ -988,23 +988,25 @@ export function AdminDashboard() {
     }
   };
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (refreshAnalytics = true) => {
     const generation = ++loadGeneration.current;
     setBusy(true);
-    void api<{ servers: IdentifiedNamingServer[] }>("/api/admin/premium")
+    void api<{ servers: IdentifiedNamingServer[] }>("/api/admin/premium?serversOnly=1")
       .then(data => { if (generation === loadGeneration.current) setPremiumNamingServers(data.servers); })
       .catch(() => { if (generation === loadGeneration.current) setPremiumNamingServers([]); });
     // Secondary data loads in parallel and never blocks the server list.
-    void api<{ categories: Record<string, string> }>("/api/admin/categories")
-      .then(data => { if (generation === loadGeneration.current) setAdminCategories(data.categories); }).catch(() => {});
-    void api<any>("/api/admin/users?summary=1")
-      .then((uData) => { if (generation === loadGeneration.current) setUserAnalytics(uData); })
-      .catch(() => {});
-    void api<any>("/api/admin/db-sync")
-      .then((dbData) => {
-        if (generation === loadGeneration.current && dbData?.status) setDbStatus(dbData.status);
-      })
-      .catch(() => {});
+    if (refreshAnalytics) {
+      void api<{ categories: Record<string, string> }>("/api/admin/categories")
+        .then(data => { if (generation === loadGeneration.current) setAdminCategories(data.categories); }).catch(() => {});
+      void api<any>("/api/admin/users?summary=1")
+        .then((uData) => { if (generation === loadGeneration.current) setUserAnalytics(uData); })
+        .catch(() => {});
+      void api<any>("/api/admin/db-sync")
+        .then((dbData) => {
+          if (generation === loadGeneration.current && dbData?.status) setDbStatus(dbData.status);
+        })
+        .catch(() => {});
+    }
     try {
       const data = await api<{ servers: ServerRecord[] }>("/api/admin/servers");
       if (generation !== loadGeneration.current) return;
@@ -1856,7 +1858,7 @@ export function AdminDashboard() {
         });
         setMsg(describeServerImport(result, "WireGuard profile", autoNameActive));
         setWgFiles([]);
-        await load();
+        await load(false);
         return;
       }
       // ── End WireGuard file-upload ────────────────────────────────────────
@@ -1920,7 +1922,7 @@ export function AdminDashboard() {
         });
         setMsg(describeServerImport(result, "OpenVPN profile", autoNameActive));
         setOvpnFiles([]);
-        await load();
+        await load(false);
         return;
       }
       // ── End OpenVPN file-upload ──────────────────────────────────────────
@@ -1938,7 +1940,7 @@ export function AdminDashboard() {
         });
         setMsg(describeServerImport(result, "profile", autoNameActive));
         reset(false);
-        await load();
+        await load(false);
         return;
       }
 
@@ -2099,7 +2101,7 @@ export function AdminDashboard() {
       });
       setMsg(describeServerImport(result, "server", autoName));
       setBulk("");
-      await load();
+      await load(false);
     } catch (error) {
       setMsg({ ok: false, text: error instanceof Error ? error.message : "Bulk import failed" });
     } finally {

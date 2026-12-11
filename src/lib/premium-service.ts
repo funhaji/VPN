@@ -503,13 +503,24 @@ export async function resetDeviceTrial(deviceHash: string) {
 }
 
 export async function savePremiumServer(input: { id?: string; name: string; country: string; node: string; rawConfig: string }) {
-  const id = input.id ?? randomUUID();
-  const encrypted = JSON.stringify(encryptConfig(input.rawConfig));
+  await savePremiumServers([input]);
+}
+
+/** One transaction for the entire mirror batch; never expose templates in audit logs. */
+export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string }[]) {
+  if (!inputs.length) return;
+  await ensurePremiumSchema();
+  const rows = inputs.map(input => ({ id: input.id ?? randomUUID(), name: input.name, country: input.country,
+    controller_node: input.node, config_json: JSON.stringify(encryptConfig(input.rawConfig)) }));
   await premiumDb().begin(async tx => {
     await tx`INSERT INTO premium_servers(id, name, country, controller_node, config_json)
-      VALUES(${id}, ${input.name}, ${input.country}, ${input.node}, ${encrypted})
-      ON CONFLICT (id) DO UPDATE SET name = ${input.name}, country = ${input.country}, controller_node = ${input.node}, config_json = ${encrypted}`;
+      SELECT id::uuid, name, country, controller_node, config_json
+      FROM jsonb_to_recordset(${tx.json(rows)}::jsonb)
+        AS incoming(id text, name text, country text, controller_node text, config_json text)
+      ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, country = EXCLUDED.country,
+        controller_node = EXCLUDED.controller_node, config_json = EXCLUDED.config_json`;
     await tx`INSERT INTO premium_security_logs(event, detail)
-      VALUES('admin_server_added', ${`Private server ${id} added; template is not recorded`})`;
+      SELECT 'admin_server_added', 'Private server ' || id || ' added; template is not recorded'
+      FROM jsonb_to_recordset(${tx.json(rows.map(({ id }) => ({ id })))}::jsonb) AS incoming(id text)`;
   });
 }

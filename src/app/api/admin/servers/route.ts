@@ -10,7 +10,7 @@ import { serverInputSchema } from "@/lib/validation";
 import { normalizeLocationCode } from "@/lib/countries";
 import { createAutoNamer, namingServersForTier, planLocationRename, type IdentifiedNamingServer } from "@/lib/server-naming";
 import { checkServerDuplicates } from "@/lib/duplicate-check";
-import { savePremiumServer } from "@/lib/premium-service";
+import { savePremiumServer, savePremiumServers } from "@/lib/premium-service";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
 
 export const dynamic = "force-dynamic";
@@ -29,7 +29,7 @@ async function listPremiumNamingServers(): Promise<IdentifiedNamingServer[]> {
 }
 
 async function creationNamers(needsFree: boolean, needsPremium: boolean) {
-  const catalog = await listServers(false);
+  const catalog = await listServerNamingRows();
   if (needsPremium) await ensurePremiumSchema();
   const premium = needsPremium ? await listPremiumNamingServers() : [];
   return {
@@ -131,7 +131,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: "Empty server list" }, { status: 400 });
       }
       const batchAutoName = (payload as { autoName?: unknown }).autoName === true;
-      const validServers = [];
+      const validServers: { data: ReturnType<typeof serverInputSchema.parse>; autoName: boolean }[] = [];
       for (const item of incoming) {
         const parsedItem = serverInputSchema.safeParse(item);
         if (!parsedItem.success) {
@@ -170,13 +170,15 @@ export async function POST(request: NextRequest) {
       });
       await createServers(records);
       const premiumWarnings: string[] = [];
-      for (let i = 0; i < records.length; i += 1) {
-        if (!records[i].isPremium) continue;
+      const premiumRecords = records.flatMap((record, i) => record.isPremium
+        ? [{ id: record.id, name: record.name, country: record.country, node: validServers[i].data.premiumNode ?? "default", rawConfig: validServers[i].data.rawConfig }]
+        : []);
+      if (premiumRecords.length) {
         try {
-          await savePremiumServer({ name: records[i].name, country: records[i].country, node: validServers[i].data.premiumNode ?? "default", rawConfig: validServers[i].data.rawConfig, id: records[i].id });
+          await savePremiumServers(premiumRecords);
         } catch (premiumError) {
-          console.error("Failed to register premium server:", premiumError);
-          premiumWarnings.push(`${records[i].name}: saved but not registered as premium (premium database unavailable)`);
+          console.error("Failed to register premium servers:", premiumError);
+          premiumWarnings.push(...premiumRecords.map(record => `${record.name}: saved but not registered as premium (premium database unavailable)`));
         }
       }
       revalidateServerCatalog();

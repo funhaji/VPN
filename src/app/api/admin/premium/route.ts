@@ -15,6 +15,10 @@ export async function GET(request: NextRequest) {
   try {
     await ensurePremiumSchema();
     const sql = premiumDb();
+    if (request.nextUrl.searchParams.get("serversOnly") === "1") {
+      const servers = await sql`SELECT id, name, country FROM premium_servers ORDER BY name, id`;
+      return Response.json({ servers }, { headers });
+    }
     const [subscriptions, servers, logs, devices, enrolledDevices, bindings] = await Promise.all([
       sql`SELECT id, reference, kind, days, device_limit, traffic_limit, used_bytes, activated_at, expires_at, revoked_at,
         (SELECT COUNT(*)::int FROM premium_redemptions WHERE subscription_id = s.id) AS devices FROM premium_subscriptions s ORDER BY created_at DESC LIMIT 200`,
