@@ -108,6 +108,17 @@ test("probe catalog has constant query count, compact rows, no session writes, a
     assert.ok(!f.queries.some(q => q.includes("FROM premium_servers")));
   }
 });
+test("native first-page payload omits the cursor and subsequent pages use the returned cursor", async () => {
+  const f = fixture(2049);
+  const firstPayload = JSON.parse('{}');
+  const first = await f.premiumPingCatalog("device", firstPayload.after);
+  assert.equal(first.servers.length, 2048);
+  const nextPayload = JSON.parse(JSON.stringify({ after: first.next }));
+  const next = await f.premiumPingCatalog("device", nextPayload.after);
+  assert.deepEqual(next.servers.map(row => row.id), [f.rows.at(-1).id]);
+  assert.equal(next.next, null);
+});
+
 test("catalog validates cursors before database access and counts UTF-8 response bytes", async () => {
   const f = fixture(2);
   for (const after of [null, "", "not-a-uuid", {}, 12])

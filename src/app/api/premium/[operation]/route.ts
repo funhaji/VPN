@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { authenticatePremium, digest, premiumRateLimit, PremiumError } from "@/lib/premium-proof";
+import { migratePremiumNative } from "@/lib/premium-migration";
 import { ensurePremiumSchema } from "@/lib/premium-db";
 import { logoutPremium, premiumAccount, premiumLease, premiumAutoSession, premiumPingCatalog, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
@@ -20,7 +21,15 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest, context: { params: Promise<{ operation: string }> }) {
   try {
     await ensurePremiumSchema();
-    await enforcePremiumAccess(request);
+    const { operation } = await context.params;
+    let settlementOnly = false;
+    try { await enforcePremiumAccess(request); }
+    catch (error) {
+      // A denylist blocks entitlement access, not authenticated historical debt.
+      // Only this operation may proceed, and proof still requires its pinned key.
+      if (request.method !== "POST" || operation !== "usage" || !(error instanceof PremiumError) || error.code !== "access_blocked") throw error;
+      settlementOnly = true;
+    }
     if (request.method !== "POST") {
       await blockPremiumRequest(request, "Invalid premium request method");
       throw new PremiumError("Premium access blocked", 403, "access_blocked");
@@ -29,15 +38,23 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
     const ip = premiumSourceIp(request) || "unknown";
     await premiumRateLimit(`ip:${digest(ip)}`, 120);
     const body = await readBoundedBody(request, 16_384);
-    const { operation } = await context.params;
-    const { deviceHash } = await authenticatePremium(request, body, { recover: operation === "recover" });
+    // Dual-proof migration is the only key-change authority; ordinary auth stays pinned.
+    if (operation === "migrate-native") return Response.json(await migratePremiumNative(request, body), { headers });
+    const { deviceHash, blocked } = await authenticatePremium(request, body, { recover: operation === "recover", settleUsage: operation === "usage" });
     let data;
     try { data = JSON.parse(body); } catch { throw new PremiumError("Invalid JSON", 400, "bad_payload"); }
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new PremiumError("Invalid body", 400, "bad_payload");
     if (operation === "account") return Response.json(await premiumAccount(deviceHash), { headers });
     if (operation === "usage") {
       if (typeof data.sessionId !== "string" || !/^[a-f0-9-]{36}$/.test(data.sessionId) || !Number.isSafeInteger(data.totalBytes) || data.totalBytes < 0) throw new PremiumError("Invalid usage report", 400, "invalid_usage");
-      return Response.json(await reportPremiumUsage(deviceHash, data.sessionId, data.totalBytes), { headers });
+      const result = await reportPremiumUsage(deviceHash, data.sessionId, data.totalBytes);
+      if (settlementOnly || blocked) {
+        // An IP/device access ban must never turn a receipt into authorization,
+        // even if the current subscription is active or the block just cleared.
+        return Response.json({ ...result, account: { ...result.account, active: false, remainingMs: 0, trialAvailable: false, blocked: true },
+          expiresAt: null, subscriptionExpiresAt: null, subscriptionRemainingMs: 0, remainingBytes: 0 }, { headers });
+      }
+      return Response.json(result, { headers });
     }
     if (operation === "previews") {
       await premiumRateLimit(`previews:${deviceHash}`, 30);

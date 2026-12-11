@@ -231,24 +231,30 @@ export async function premiumLease(deviceHash: string, serverId: string) {
     Array.isArray(runtimeProfile.outbound) || !["xray", "xray-core", "sing-box", "xray-jumpjump"].includes(String(runtimeProfile.engine))) {
     throw new PremiumError("This premium server profile is not supported by the premium runtime. Contact @AstroVPN_Help.", 422, "unsupported_profile");
   }
-  // Recheck after profile preparation to close revoke/expiry races before releasing credentials.
-  const current = await premiumAccount(deviceHash);
-  const [binding] = await sql`SELECT active_subscription FROM premium_devices WHERE device_hash = ${deviceHash} AND blocked_at IS NULL`;
-  if (!current.active || binding?.active_subscription !== device.active_subscription || current.reference !== account.reference) throw new PremiumError("Premium no longer active", 403);
-  const [enabled] = await sql`SELECT id FROM premium_servers WHERE id = ${serverId} AND enabled = TRUE`;
-  if (!enabled) throw new PremiumError("Server unavailable", 403);
-  // Starting the native Android service can be delayed while the app returns
-  // from the background. Give a newly issued lease enough time to reach it.
-  const serverNow = Date.now();
-  const subscriptionRemainingMs = Math.max(0, new Date(current.expiresAt).getTime() - serverNow);
-  const leaseRemainingMs = Math.min(5 * 60_000, subscriptionRemainingMs);
-  const until = serverNow + leaseRemainingMs;
-  if (!Number.isFinite(until) || leaseRemainingMs <= 0) throw new PremiumError("Premium no longer active", 403);
-  const id = randomUUID();
-  await sql`INSERT INTO premium_usage_sessions(id, device_hash, subscription_id, server_id) VALUES(${id}, ${deviceHash}, ${device.active_subscription}, ${serverId})`;
-  return { id, expiresAt: new Date(until).toISOString(), leaseRemainingMs, subscriptionExpiresAt: current.expiresAt,
-    subscriptionRemainingMs, rawConfig, runtimeProfile, options,
-    remainingBytes: Math.max(0, current.trafficLimit - current.usedBytes) };
+  return sql.begin(async tx => {
+    // Match batch issuance's device -> subscription -> server order. Hold the
+    // authorization locks through insertion, not just an earlier account read.
+    const [binding] = await tx`SELECT active_subscription FROM premium_devices
+      WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR SHARE`;
+    if (binding?.active_subscription !== device.active_subscription) throw new PremiumError("Premium no longer active", 403);
+    const [current] = await tx`SELECT reference, expires_at, traffic_limit, used_bytes FROM premium_subscriptions
+      WHERE id = ${device.active_subscription} AND revoked_at IS NULL
+        AND expires_at > NOW() AND used_bytes < traffic_limit FOR SHARE`;
+    if (!current || current.reference !== account.reference) throw new PremiumError("Premium no longer active", 403);
+    const [enabled] = await tx`SELECT id, config_json FROM premium_servers WHERE id = ${serverId} AND enabled = TRUE FOR SHARE`;
+    if (!enabled || enabled.config_json !== server.config_json) throw new PremiumError("Server changed or is no longer available. Refresh and retry.", 409, "server_changed");
+    // Starting the native Android service can be delayed while the app returns
+    // from the background. Authorization still never exceeds five minutes.
+    const serverNow = Date.now();
+    const subscriptionRemainingMs = Math.max(0, new Date(current.expires_at).getTime() - serverNow);
+    const leaseRemainingMs = Math.min(5 * 60_000, subscriptionRemainingMs);
+    const remainingBytes = Number(BigInt(current.traffic_limit) - BigInt(current.used_bytes));
+    if (!Number.isFinite(leaseRemainingMs) || leaseRemainingMs <= 0 || !Number.isSafeInteger(remainingBytes) || remainingBytes <= 0) throw new PremiumError("Premium no longer active", 403);
+    const id = randomUUID();
+    await tx`INSERT INTO premium_usage_sessions(id, device_hash, subscription_id, server_id) VALUES(${id}, ${deviceHash}, ${device.active_subscription}, ${serverId})`;
+    return { id, accountingReference: current.reference, expiresAt: new Date(serverNow + leaseRemainingMs).toISOString(), leaseRemainingMs,
+      subscriptionExpiresAt: new Date(current.expires_at).toISOString(), subscriptionRemainingMs, rawConfig, runtimeProfile, options, remainingBytes };
+  });
 }
 
 /** Bounded, authenticated ping preparation. Connection leases stay one-at-a-time. */
@@ -304,10 +310,12 @@ export async function premiumPingLeases(deviceHash: string, serverIds: string[])
     const [binding] = await tx`SELECT active_subscription FROM premium_devices
       WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR SHARE`;
     if (binding?.active_subscription !== initial.subscription_id) throw new PremiumError("Premium no longer active", 403);
-    const [current] = await tx`SELECT expires_at, traffic_limit, used_bytes FROM premium_subscriptions
+    const [current] = await tx`SELECT reference, expires_at, traffic_limit, used_bytes FROM premium_subscriptions
       WHERE id = ${initial.subscription_id} AND revoked_at IS NULL
         AND expires_at > NOW() AND used_bytes < traffic_limit FOR SHARE`;
     if (!current) throw new PremiumError("Premium no longer active", 403);
+    const remainingBytes = Number(BigInt(current.traffic_limit) - BigInt(current.used_bytes));
+    if (!Number.isSafeInteger(remainingBytes) || remainingBytes <= 0) throw new PremiumError("Premium no longer active", 403);
     if (prepared.length) {
       const ids = prepared.map(server => server.serverId);
       const enabled = await tx`SELECT id, config_json FROM premium_servers
@@ -331,10 +339,10 @@ export async function premiumPingLeases(deviceHash: string, serverIds: string[])
     return { results: serverIds.map(serverId => {
       const server = preparedById.get(serverId);
       if (!server) return failures.get(serverId)!;
-      return { serverId, lease: { id: server.id, rawConfig: server.rawConfig, runtimeProfile: server.runtimeProfile, options,
+      return { serverId, lease: { id: server.id, accountingReference: current.reference, rawConfig: server.rawConfig, runtimeProfile: server.runtimeProfile, options,
         expiresAt: new Date(serverNow + leaseRemainingMs).toISOString(), leaseRemainingMs,
         subscriptionExpiresAt: expiresAt, subscriptionRemainingMs,
-        remainingBytes: Math.max(0, Number(current.traffic_limit) - Number(current.used_bytes)) } };
+        remainingBytes } };
     }) };
   });
 }
@@ -392,10 +400,12 @@ export async function premiumAutoSession(deviceHash: string, serverId: string, c
     const [binding] = await tx`SELECT active_subscription FROM premium_devices
       WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR SHARE`;
     if (!binding?.active_subscription) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
-    const [sub] = await tx`SELECT expires_at, traffic_limit, used_bytes FROM premium_subscriptions
+    const [sub] = await tx`SELECT reference, expires_at, traffic_limit, used_bytes FROM premium_subscriptions
       WHERE id = ${binding.active_subscription} AND revoked_at IS NULL
         AND expires_at > NOW() AND used_bytes < traffic_limit FOR SHARE`;
     if (!sub) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
+    const remainingBytes = Number(BigInt(sub.traffic_limit) - BigInt(sub.used_bytes));
+    if (!Number.isSafeInteger(remainingBytes) || remainingBytes <= 0) throw new PremiumError("Premium no longer active", 403, "inactive_binding");
     const [server] = await tx`SELECT config_json FROM premium_servers WHERE id = ${serverId} AND enabled = TRUE FOR SHARE`;
     if (!server || digest(server.config_json) !== configRevision) throw new PremiumError("Server changed; run Auto Connect again", 409, "server_changed");
     const now = Date.now();
@@ -405,9 +415,9 @@ export async function premiumAutoSession(deviceHash: string, serverId: string, c
     const id = randomUUID();
     await tx`INSERT INTO premium_usage_sessions(id, device_hash, subscription_id, server_id)
       VALUES(${id}, ${deviceHash}, ${binding.active_subscription}, ${serverId})`;
-    return { id, expiresAt: new Date(now + leaseRemainingMs).toISOString(), leaseRemainingMs,
+    return { id, accountingReference: sub.reference, expiresAt: new Date(now + leaseRemainingMs).toISOString(), leaseRemainingMs,
       subscriptionExpiresAt: new Date(sub.expires_at).toISOString(), subscriptionRemainingMs,
-      remainingBytes: Math.max(0, Number(sub.traffic_limit) - Number(sub.used_bytes)) };
+      remainingBytes };
   });
 }
 
@@ -415,27 +425,37 @@ export async function premiumAutoSession(deviceHash: string, serverId: string, c
 // Per-session high-water marks make retries idempotent; the subscription row
 // serializes concurrent devices so increments cannot overwrite each other.
 export async function reportPremiumUsage(deviceHash: string, sessionId: string, totalBytes: number) {
-  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(sessionId) || !Number.isSafeInteger(totalBytes) || totalBytes < 0) throw new PremiumError("Invalid usage report", 400, "invalid_usage");
+  if (typeof sessionId !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(sessionId) || !Number.isSafeInteger(totalBytes) || totalBytes < 0) throw new PremiumError("Invalid usage report", 400, "invalid_usage");
   const sql = premiumDb();
   let sessionActive = false;
-  await sql.begin(async tx => {
+  const usageAcknowledgement = await sql.begin(async tx => {
     const [session] = await tx`SELECT * FROM premium_usage_sessions WHERE id = ${sessionId} AND device_hash = ${deviceHash} FOR UPDATE`;
     if (!session) throw new PremiumError("Unknown premium usage session", 404, "unknown_session");
-    const [binding] = await tx`SELECT active_subscription FROM premium_devices WHERE device_hash = ${deviceHash} AND blocked_at IS NULL FOR UPDATE`;
-    sessionActive = binding?.active_subscription === session.subscription_id;
-    if (!sessionActive) return;
-    const delta = BigInt(totalBytes) > BigInt(session.reported_bytes) ? BigInt(totalBytes) - BigInt(session.reported_bytes) : BigInt(0);
-    await tx`UPDATE premium_subscriptions SET used_bytes = LEAST(traffic_limit, used_bytes + ${delta.toString()}::bigint),
+    const [binding] = await tx`SELECT active_subscription, blocked_at FROM premium_devices WHERE device_hash = ${deviceHash} FOR UPDATE`;
+    sessionActive = Boolean(binding && !binding.blocked_at && binding.active_subscription === session.subscription_id);
+    // The device binding controls renewal, NEVER ownership of historical usage.
+    // Keep the established session -> device -> subscription lock order even
+    // when the device is blocked, logged out or bound to a replacement plan.
+    const previousTotal = BigInt(session.reported_bytes);
+    if (previousTotal < BigInt(0) || previousTotal > BigInt(Number.MAX_SAFE_INTEGER)) throw new PremiumError("Premium accounting total unavailable", 409, "accounting_unavailable");
+    const delta = BigInt(totalBytes) > previousTotal ? BigInt(totalBytes) - previousTotal : BigInt(0);
+    const [subscription] = await tx`UPDATE premium_subscriptions SET used_bytes = LEAST(traffic_limit, used_bytes + ${delta.toString()}::bigint),
       expires_at = CASE WHEN used_bytes + ${delta.toString()}::bigint >= traffic_limit THEN LEAST(expires_at, NOW()) ELSE expires_at END
-      WHERE id = ${session.subscription_id}`;
-    await tx`UPDATE premium_usage_sessions SET reported_bytes = GREATEST(reported_bytes, ${totalBytes}) WHERE id = ${sessionId}`;
+      WHERE id = ${session.subscription_id} RETURNING reference`;
+    if (!subscription) throw new PremiumError("Premium accounting subscription unavailable", 409, "accounting_unavailable");
+    const [stored] = await tx`UPDATE premium_usage_sessions SET reported_bytes = GREATEST(reported_bytes, ${totalBytes}) WHERE id = ${sessionId} RETURNING reported_bytes`;
+    const committedTotal = Number(stored?.reported_bytes);
+    if (!stored || !Number.isSafeInteger(committedTotal) || committedTotal < totalBytes || typeof subscription.reference !== "string" || !subscription.reference) throw new PremiumError("Premium accounting total unavailable", 409, "accounting_unavailable");
+    // A stale lower submission returns the locked high-water mark, not a false
+    // echo. Clients requiring an exact submitted-total receipt must reject it.
+    return { sessionId, totalBytes: committedTotal, subscriptionReference: String(subscription.reference) };
   });
   const account = await premiumAccount(deviceHash);
   const [binding] = await sql`SELECT active_subscription FROM premium_devices WHERE device_hash = ${deviceHash} AND blocked_at IS NULL`;
   const [session] = await sql`SELECT subscription_id, server_id FROM premium_usage_sessions WHERE id = ${sessionId} AND device_hash = ${deviceHash}`;
   const [server] = session ? await sql`SELECT id FROM premium_servers WHERE id = ${session.server_id} AND enabled = TRUE` : [];
-  const active = sessionActive && account.active && binding?.active_subscription === session?.subscription_id && Boolean(server);
-  return { account, expiresAt: active ? new Date(Math.min(Date.now() + 20 * 60_000, new Date(account.expiresAt).getTime())).toISOString() : null,
+  const active = sessionActive && account.active && account.reference === usageAcknowledgement.subscriptionReference && binding?.active_subscription === session?.subscription_id && Boolean(server);
+  return { account, usageAcknowledgement, expiresAt: active ? new Date(Math.min(Date.now() + 20 * 60_000, new Date(account.expiresAt).getTime())).toISOString() : null,
     subscriptionExpiresAt: active ? account.expiresAt : null,
     subscriptionRemainingMs: active ? account.remainingMs : 0,
     remainingBytes: active ? Math.max(0, account.trafficLimit - account.usedBytes) : 0 };

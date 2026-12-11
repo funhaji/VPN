@@ -42,6 +42,24 @@ test("heartbeat uses the gateway and signed original IP too", async () => {
   });
 });
 
+test("native migration forwards exact dual-proof payload and headers only to the fixed origin", async () => {
+  const body = '{"proposal":"exact-bytes","oldPublicKey":{},"oldSignature":"old-proof"}';
+  const req = new Request("https://worker.test/api/premium/migrate-native", { method: "POST", body, headers: {
+    "cf-connecting-ip": "203.0.113.7", "x-astro-device": "and_0123456789abcdef", "x-astro-platform": "android",
+    "x-astro-premium": "astro-premium-v1", "x-astro-time": String(Date.now()), "x-astro-nonce": "migration-nonce",
+    "x-astro-key": "new-public-key", "x-astro-signature": "new-proof",
+  } });
+  const response = await handlePremiumProxy(req, env, async (url, init) => {
+    assert.equal(url, "https://astrovpn.vercel.app/api/premium/migrate-native");
+    const forwarded = new Request(url, init);
+    assert.equal(await forwarded.text(), body);
+    for (const [key, value] of req.headers) if (key.startsWith("x-astro-")) assert.equal(forwarded.headers.get(key), value);
+    assert.equal(premiumProxyIp(forwarded), "203.0.113.7");
+    return Response.json({ status: "migrated" });
+  });
+  assert.equal(response.status, 200);
+});
+
 test("forged, changed, stale or missing proxy proofs never override backend ingress IP", async () => {
   assert.equal(premiumProxyIp(request()), null);
   await handlePremiumProxy(request(), env, async (url, init) => {

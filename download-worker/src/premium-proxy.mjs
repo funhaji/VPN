@@ -1,6 +1,6 @@
 // Fixed upstream and explicit routes: this must never become an open proxy.
 const ORIGIN = "https://astrovpn.vercel.app";
-const operations = new Set(["account", "usage", "previews", "trial", "redeem", "ping-catalog", "auto-session", "lease", "ping-leases", "recover", "logout"]);
+const operations = new Set(["account", "usage", "previews", "trial", "redeem", "ping-catalog", "auto-session", "lease", "ping-leases", "recover", "logout", "migrate-native"]);
 const proofHeaders = ["x-astro-premium", "x-astro-device", "x-astro-platform", "x-astro-version", "x-astro-time", "x-astro-nonce", "x-astro-key", "x-astro-signature"];
 const cors = {
   "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS",
