@@ -19,6 +19,14 @@ Public catalogs, downloads, and heartbeat registration are not IP-blocked by it.
 ## Source IP
 
 On Vercel, enforcement uses the platform-overwritten `x-vercel-forwarded-for`.
+Requests through the download Worker's premium gateway instead use the original
+visitor IP only after verifying its short-lived HMAC with
+`DOWNLOAD_SIGNING_SECRET` (matching the Worker's existing `SIGNING_SECRET`). The
+proof binds the method, path, device and request nonce. Client-supplied proxy/IP
+headers without a valid proof cannot override the ingress IP. Deploy this
+verification before the gateway; otherwise all proxied clients share edge IP
+rate limits and can be affected by the same edge IP block. See
+`download-worker/README.md` for rollout and the Cloudflare-first Android flow.
 Elsewhere, set `PREMIUM_TRUSTED_IP_HEADER` to the name of a header your reverse
 proxy **always overwrites**. Do not configure a pass-through client header.
 Without a trusted valid IP, requests are still denied/device-blocked but no IP

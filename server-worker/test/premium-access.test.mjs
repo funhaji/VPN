@@ -2,11 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { stripTypeScriptTypes } from "node:module";
+import { handlePremiumProxy } from "../../download-worker/src/premium-proxy.mjs";
+
+const proxySource = await readFile(new URL("../../src/lib/premium-proxy.ts", import.meta.url), "utf8");
+const { premiumProxyIp } = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(proxySource)).toString("base64")}`);
 
 const digest = value => createHash("sha256").update(value).digest("base64url");
 const state = { blocks: [], logs: [], registered: true, unavailable: false };
 globalThis.__premiumAccessTest = {
   digest,
+  premiumProxyIp,
   PremiumError: class extends Error { constructor(message, status, code) { super(message); this.status = status; this.code = code; } },
   premiumDb: () => Object.assign(async (strings, ...values) => {
     const sql = strings.join("?");
@@ -21,8 +27,8 @@ let source = await readFile(new URL("../../src/lib/premium-access.ts", import.me
 source = source.replace(/import \{ digest, PremiumError, PREMIUM_MARKER \} from "@\/lib\/premium-proof";/,
   'const { digest, PremiumError } = globalThis.__premiumAccessTest; const PREMIUM_MARKER = "astro-premium-v1";')
   .replace(/import \{ premiumDb \} from "@\/lib\/premium-db";/, 'const { premiumDb } = globalThis.__premiumAccessTest;')
-  .replace(/import \{ queryDeviceRead \} from "@\/lib\/db";/, 'const { queryDeviceRead } = globalThis.__premiumAccessTest;');
-const { stripTypeScriptTypes } = await import("node:module");
+  .replace(/import \{ queryDeviceRead \} from "@\/lib\/db";/, 'const { queryDeviceRead } = globalThis.__premiumAccessTest;')
+  .replace(/import \{ premiumProxyIp \} from "@\/lib\/premium-proxy";/, 'const { premiumProxyIp } = globalThis.__premiumAccessTest;');
 const guard = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source)).toString("base64")}`);
 const headers = () => ({ "x-astro-device": "and_0123456789abcdef", "x-astro-platform": "android", "x-astro-premium": "astro-premium-v1",
   "x-astro-time": String(Date.now()), "x-astro-nonce": "nonce", "x-astro-key": "key", "x-astro-signature": "signature", "x-vercel-forwarded-for": "203.0.113.1" });
@@ -63,4 +69,28 @@ test("database outages deny access without poisoning the block list", async () =
 test("untrusted forwarded headers cannot select an IP to ban", () => {
   reset(); delete process.env.VERCEL; delete process.env.PREMIUM_TRUSTED_IP_HEADER;
   assert.equal(guard.premiumSourceIp(request(headers())), null);
+});
+
+test("proxied visitors sharing an edge retain separate source IPs and IP blocks", async () => {
+  reset();
+  const secret = "test-only-access-proxy-secret";
+  process.env.DOWNLOAD_SIGNING_SECRET = secret;
+  const proxied = async (ip, device = "and_0123456789abcdef") => {
+    let forwarded;
+    await handlePremiumProxy(new Request("https://worker.test/api/premium/previews", {
+      method: "POST", body: "{}", headers: { ...headers(), "x-astro-device": device, "cf-connecting-ip": ip },
+    }), { SIGNING_SECRET: secret }, async (url, init) => {
+      forwarded = new Request(url, { ...init, headers: { ...Object.fromEntries(init.headers), "x-vercel-forwarded-for": "198.51.100.5" } });
+      return Response.json({});
+    });
+    return forwarded;
+  };
+  const first = await proxied("203.0.113.7");
+  const second = await proxied("203.0.113.8", "and_1111111111111111");
+  assert.equal(guard.premiumSourceIp(first), "203.0.113.7");
+  assert.equal(guard.premiumSourceIp(second), "203.0.113.8");
+  await guard.blockPremiumRequest(first, "fixture");
+  await assert.rejects(guard.enforcePremiumAccess(await proxied("203.0.113.7")), error => error.code === "access_blocked");
+  await guard.enforcePremiumAccess(second);
+  assert.deepEqual(state.blocks.filter(block => block.kind === "ip"), [{ kind: "ip", hash: digest("203.0.113.7") }]);
 });

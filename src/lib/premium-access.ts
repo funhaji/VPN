@@ -2,9 +2,12 @@ import { isIP } from "node:net";
 import { digest, PremiumError, PREMIUM_MARKER } from "@/lib/premium-proof";
 import { premiumDb } from "@/lib/premium-db";
 import { queryDeviceRead } from "@/lib/db";
+import { premiumProxyIp } from "@/lib/premium-proxy";
 
 // Application-level denylist: affects premium routes only, not public APIs.
 export function premiumSourceIp(request: Request): string | null {
+  const proxyIp = premiumProxyIp(request);
+  if (proxyIp) return proxyIp;
   // Vercel overwrites this header at ingress. Never trust a client-supplied XFF
   // on other deployments: explicitly configure the reverse proxy to overwrite it.
   const header = process.env.VERCEL ? "x-vercel-forwarded-for" : process.env.PREMIUM_TRUSTED_IP_HEADER;

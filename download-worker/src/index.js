@@ -20,6 +20,7 @@
  */
 
 import { handleRequest as handleServerApi } from "../../server-worker/src/index.mjs";
+import { handlePremiumProxy, isPremiumProxyPath } from "./premium-proxy.mjs";
 
 const CONTENT_TYPES = {
   apk: "application/vnd.android.package-archive",
@@ -155,6 +156,7 @@ function clientHeaders(originRes, file) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (isPremiumProxyPath(url.pathname)) return handlePremiumProxy(request, env);
     if (url.pathname.startsWith("/v2/")) return handleServerApi(request, env);
 
     // IP echo for the app (/api/client/ip on the site is proxied here so it

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { queryDeviceRead, recordClientHeartbeat } from "@/lib/db";
 import { limitRequest } from "@/lib/auth";
+import { premiumProxyIp } from "@/lib/premium-proxy";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,10 @@ export async function OPTIONS() {
 }
 
 export async function POST(request: NextRequest) {
-  if (!limitRequest(request)) {
+  const proxyIp = premiumProxyIp(request);
+  // Keep per-visitor registration limits instead of grouping all gateway users.
+  const rateRequest = proxyIp ? { headers: new Headers({ "x-forwarded-for": proxyIp }) } as NextRequest : request;
+  if (!limitRequest(rateRequest)) {
     return NextResponse.json({ error: "Too many requests" }, { status: 429, headers: corsHeaders });
   }
 
