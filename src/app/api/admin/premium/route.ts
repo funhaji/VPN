@@ -54,6 +54,7 @@ export async function GET(request: NextRequest) {
   } catch { return Response.json({ error: "Premium database unavailable. Connect the main Neon database (NEON_DATABASE_URL) in Vercel env vars, or set PREMIUM_DATABASE_URL." }, { status: 503, headers }); }
 }
 const schema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("lookup-key"), keyHash: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }),
   z.object({ action: z.literal("trial-settings"), enabled: z.boolean() }),
   z.object({ action: z.literal("delete-subscription"), id: z.string().uuid() }),
   z.object({ action: z.literal("issue"), days: z.number().int().min(1).max(3650), devices: z.number().int().min(1).max(100), bytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }),
@@ -74,6 +75,20 @@ export async function POST(request: NextRequest) {
     if (!data.success) return Response.json({ error: "Invalid premium input" }, { status: 400, headers });
     await ensurePremiumSchema();
     const input = data.data;
+    if (input.action === "lookup-key") {
+      const sql = premiumDb();
+      const [subscription] = await sql`SELECT id, reference, kind, days, device_limit, traffic_limit, used_bytes, activated_at, expires_at, revoked_at,
+        (SELECT COUNT(*)::int FROM premium_redemptions WHERE subscription_id = s.id) AS devices
+        FROM premium_subscriptions s WHERE s.key_hash = ${input.keyHash}`;
+      if (!subscription) return Response.json({ subscription: null, bindings: [] }, { headers });
+      const bindings = await sql`SELECT ${subscription.id}::uuid AS subscription_id, d.device_hash, d.device_id, d.platform, d.blocked_at,
+        COALESCE(r.redeemed_at, d.created_at) AS redeemed_at
+        FROM premium_devices d LEFT JOIN premium_redemptions r
+          ON r.device_hash = d.device_hash AND r.subscription_id = ${subscription.id}
+        WHERE r.subscription_id IS NOT NULL OR d.active_subscription = ${subscription.id}
+        ORDER BY redeemed_at DESC`;
+      return Response.json({ subscription, bindings }, { headers });
+    }
     if (input.action === "delete-subscription") return Response.json(await deletePremiumSubscription(input.id), { headers });
     if (input.action === "trial-settings") await premiumDb().begin(async tx => {
       await tx`UPDATE premium_settings SET trials_enabled = ${input.enabled} WHERE id = 1`;

@@ -8,6 +8,20 @@ type Log = { id: string; device_hash: string | null; device_id: string | null; s
 type BlockedDevice = { device_hash: string; device_id: string | null; platform: string | null; blocked_at: string };
 type EnrolledDevice = { device_hash: string; device_id: string | null; platform: string | null; blocked_at: string | null; trial_claimed_at: string | null; active_reference: string | null; linked_trial: boolean };
 type DeviceBinding = { subscription_id: string; device_hash: string; device_id: string | null; platform: string; blocked_at: string | null; redeemed_at: string };
+type KeyLookup = { subscription: Subscription | null; bindings: DeviceBinding[] };
+
+async function lookupSubscription(key: string, signal: AbortSignal): Promise<KeyLookup> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+  const keyHash = btoa(String.fromCharCode(...new Uint8Array(hash))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const response = await fetch("/api/admin/premium", {
+    method: "POST", cache: "no-store", signal, headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "lookup-key", keyHash }),
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "Subscription lookup failed");
+  return result;
+}
+
 export function PremiumPanel() {
   const [data, setData] = useState<{ subscriptions: Subscription[]; servers: Server[]; logs: Log[]; devices: BlockedDevice[]; enrolledDevices: EnrolledDevice[]; bindings: DeviceBinding[]; trialsEnabled: boolean }>();
   const [section, setSection] = useState<"subscriptions" | "servers" | "security">("subscriptions");
@@ -17,6 +31,9 @@ export function PremiumPanel() {
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState("");
   const [search, setSearch] = useState("");
+  const [lookup, setLookup] = useState<KeyLookup | "failed">();
+  const keySearch = search.trim().toUpperCase().startsWith("ASTRO-");
+  const fullKey = /^ASTRO-[A-F0-9]{48}$/i.test(search.trim()) ? search.trim().toUpperCase() : "";
   const [issued, setIssued] = useState("");
   const [days, setDays] = useState(30);
   const [devices, setDevices] = useState(1);
@@ -39,6 +56,7 @@ export function PremiumPanel() {
   const [editExpiry, setEditExpiry] = useState("");
   const load = useCallback(async () => {
     setLoading(true);
+    setLookup(undefined);
     try {
       const response = await fetch("/api/admin/premium", { cache: "no-store" });
       const result = await response.json();
@@ -48,6 +66,15 @@ export function PremiumPanel() {
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    if (!fullKey || loading) return;
+    const controller = new AbortController();
+    void lookupSubscription(fullKey, controller.signal).then(
+      result => { if (!controller.signal.aborted) setLookup(result); },
+      () => { if (!controller.signal.aborted) setLookup("failed"); },
+    );
+    return () => controller.abort();
+  }, [fullKey, loading]);
   async function action(payload: object) {
     setBusy(true); setError(""); setNotice("");
     try {
@@ -74,7 +101,9 @@ export function PremiumPanel() {
     const expiry = sub.expires_at ? new Date(sub.expires_at) : null;
     setEditExpiry(expiry ? new Date(expiry.getTime() - expiry.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) : "");
   };
-  const visibleSubscriptions = data?.subscriptions.filter(sub => (subscriptionFilter === "all" || sub.kind === subscriptionFilter) && `${sub.reference} ${sub.kind}`.toLowerCase().includes(search.toLowerCase().trim()));
+  const match = lookup === "failed" ? undefined : lookup;
+  const visibleSubscriptions = keySearch ? (match?.subscription ? [match.subscription] : [])
+    : data?.subscriptions.filter(sub => (subscriptionFilter === "all" || sub.kind === subscriptionFilter) && `${sub.reference} ${sub.kind}`.toLowerCase().includes(search.toLowerCase().trim()));
   return <section className="space-y-5 min-w-0">
     <header className="flex flex-wrap items-center justify-between gap-4"><div><h2 className="text-xl font-semibold">Premium</h2><p className="text-sm text-slate-400">Manage subscriptions and trial activation.</p></div><button className={secondary} disabled={loading || busy} onClick={() => void load()}>{loading ? "Refreshing…" : "Refresh"}</button></header>
     {notice && <p role="status" className="rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-3 text-sm text-emerald-200">{notice}</p>}
@@ -110,13 +139,27 @@ export function PremiumPanel() {
     <div className={card}><h3 className="font-semibold">Premium servers</h3>{data?.servers.map(server => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={server.id}><span className="min-w-0 break-words">{server.name} · {server.country}<small className="block text-slate-400">{server.controller_node} · {server.enabled ? "Enabled" : "Disabled"}</small></span><button className={server.enabled ? secondary : primary} disabled={busy} onClick={() => void action({ action: "toggle-server", id: server.id, enabled: !server.enabled })}>{server.enabled ? "Disable" : "Enable"}</button></div>)}{data && !data.servers.length && <p className="text-sm text-slate-400">No premium servers yet. Add one above or use Premium only in the server editor.</p>}</div>
     </>}
     {section === "subscriptions" && <div className={card}>
-      <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">Subscriptions</h3><input aria-label="Search subscriptions" placeholder="Search reference or plan…" className={`${input} sm:max-w-xs`} value={search} onChange={e => setSearch(e.target.value)} /></div>
-      <div className="flex flex-wrap gap-2">{["all", "paid", "trial"].map(filter => <button key={filter} className={subscriptionFilter === filter ? primary : secondary} aria-pressed={subscriptionFilter === filter} onClick={() => setSubscriptionFilter(filter)}>{filter === "all" ? "All" : filter === "paid" ? "Paid" : "Trials"}</button>)}</div>
+      <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">Subscriptions</h3>
+        <div className="flex w-full items-center gap-2 sm:max-w-md">
+          <input aria-label="Search subscriptions by key, reference or plan" placeholder="Paste a key or search reference or plan…"
+            type={keySearch ? "password" : "text"} autoComplete="off" spellCheck={false} className={`${input} min-w-0`} value={search}
+            onChange={e => {
+              const value = e.target.value;
+              if (value.trim().toUpperCase() !== fullKey) setLookup(undefined);
+              setSearch(value);
+            }} />
+          {search && <button className={secondary} onClick={() => { setSearch(""); setLookup(undefined); }}>Clear</button>}
+        </div>
+      </div>
+      {keySearch ? <p role="status" className="text-sm text-slate-400">{!fullKey ? "Enter the complete ASTRO- subscription key."
+        : lookup === "failed" ? "Subscription lookup failed. Refresh to try again."
+        : !match ? "Searching all subscriptions…" : match.subscription ? "Exact key match" : "No subscription matches this key."}</p>
+        : <div className="flex flex-wrap gap-2">{["all", "paid", "trial"].map(filter => <button key={filter} className={subscriptionFilter === filter ? primary : secondary} aria-pressed={subscriptionFilter === filter} onClick={() => setSubscriptionFilter(filter)}>{filter === "all" ? "All" : filter === "paid" ? "Paid" : "Trials"}</button>)}</div>}
       {visibleSubscriptions?.map(sub => {
         const expired = Boolean(sub.expires_at && new Date(sub.expires_at).getTime() <= Date.now());
         const exhausted = Number(sub.used_bytes) >= Number(sub.traffic_limit);
         const status = sub.revoked_at ? "Revoked" : expired ? "Expired" : exhausted ? "Traffic exhausted" : sub.expires_at ? "Active" : "Awaiting redemption";
-        const assigned = data?.bindings.filter(binding => binding.subscription_id === sub.id) ?? [];
+        const assigned = match?.bindings ?? data?.bindings.filter(binding => binding.subscription_id === sub.id) ?? [];
         return <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4" key={sub.id}>
           <div className="min-w-0 space-y-2"><div className="flex flex-wrap items-center gap-2"><strong className="break-all font-mono">{sub.reference}</strong><span className={`rounded-full border px-2.5 py-1 text-xs ${status === "Active" ? "border-emerald-400/25 bg-emerald-400/10 text-emerald-200" : "border-white/15 bg-white/5 text-slate-300"}`}>{status}</span></div><p className="text-sm text-slate-400">{sub.kind} · {sub.days} days · {sub.devices}/{sub.device_limit} devices · {(Number(sub.used_bytes) / 1073741824).toFixed(2)}/{(Number(sub.traffic_limit) / 1073741824).toFixed(2)} GiB</p><p className="text-xs text-slate-400">{sub.expires_at ? `Expires ${new Date(sub.expires_at).toLocaleString()}` : "Clock starts on first redemption"}</p></div>
           <div className="flex flex-wrap gap-2 w-full sm:w-auto"><button className={secondary} disabled={busy} onClick={() => startEditing(sub)}>Edit</button>
@@ -148,7 +191,7 @@ export function PremiumPanel() {
           {assigned.length > 0 && <details className="w-full basis-full text-sm"><summary className="cursor-pointer text-slate-400">Linked devices ({assigned.length})</summary>{assigned.map(device => <div key={device.device_hash} className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2"><span className="min-w-0 break-all">{device.device_id || `Legacy hash: ${device.device_hash}`} · {device.platform}{device.blocked_at ? " · blocked" : ""}</span><button className={danger} disabled={busy} onClick={() => { if (confirm(`Remove ${device.device_id || "this device"} from ${sub.reference}?`)) void action({ action: "remove-device", id: sub.id, deviceHash: device.device_hash }); }}>Remove device</button></div>)}</details>}
         </div>;
       })}
-      {data && !visibleSubscriptions?.length && <p className="text-sm text-slate-400">{search || subscriptionFilter !== "all" ? "No subscriptions match your filters." : "No subscriptions yet. Create a key above."}</p>}
+      {!keySearch && data && !visibleSubscriptions?.length && <p className="text-sm text-slate-400">{search || subscriptionFilter !== "all" ? "No subscriptions match your filters." : "No subscriptions yet. Create a key above."}</p>}
     </div>}
     {section === "security" && <div className="space-y-4 [&>div]:max-h-[32rem] [&>div]:overflow-y-auto">
     <div className={card}><h3 className="font-semibold">Blocked devices</h3><p className="text-xs text-slate-400">Devices blocked by the protocol guard. Unblocking clears the block and restores the subscription that was revoked with it.</p>{data?.devices.length ? data.devices.map(device => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={device.device_hash}><span className="min-w-0 break-all"><strong className="font-mono text-xs">{device.device_id || `Legacy hash: ${device.device_hash}`}</strong><small className="block text-slate-400">{device.platform || "unknown platform"} · blocked {new Date(device.blocked_at).toLocaleString()}</small></span><button className={primary} disabled={busy} onClick={() => { if (confirm(`Unblock device ${device.device_id || device.device_hash.slice(0, 12)} and restore its subscription?`)) void action({ action: "unblock-device", deviceHash: device.device_hash }); }}>Unblock</button></div>) : <p className="text-sm text-slate-400">{loading ? "Loading devices…" : "No blocked devices."}</p>}</div>
