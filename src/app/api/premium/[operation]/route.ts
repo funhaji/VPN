@@ -38,7 +38,8 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
     const ip = premiumSourceIp(request) || "unknown";
     await premiumRateLimit(`ip:${digest(ip)}`, 120);
     const body = await readBoundedBody(request, 16_384);
-    // Dual-proof migration is the only key-change authority; ordinary auth stays pinned.
+    // Continuity migration verifies both keys; reinstall redemption additionally
+    // requires the paid key previously bound to this Android identity.
     if (operation === "migrate-native") return Response.json(await migratePremiumNative(request, body), { headers });
     const { deviceHash, blocked } = await authenticatePremium(request, body, { recover: operation === "recover", settleUsage: operation === "usage" });
     let data;

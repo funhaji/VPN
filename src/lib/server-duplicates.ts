@@ -68,15 +68,46 @@ export function serverIdentity(candidate: DuplicateCandidate) {
 }
 
 export function findServerDuplicates(incoming: DuplicateCandidate[], existing: DuplicateCandidate[]): DuplicateMatch[] {
-  const indexed = existing.map(server => ({ server, identity: serverIdentity(server) }));
+  type IndexedServer = { server: DuplicateCandidate; identity: ReturnType<typeof serverIdentity> };
+  const indexed: IndexedServer[] = [];
+  const exact = new Map<string, number[]>();
+  const endpoint = new Map<string, number[]>();
+  const host = new Map<string, number[]>();
+  const credential = new Map<string, number[]>();
+  const tierKey = (server: DuplicateCandidate) => server.isPremium ? "premium" : "free";
+  const add = (index: Map<string, number[]>, key: string, ordinal: number) => {
+    const values = index.get(key);
+    if (values) values.push(ordinal);
+    else index.set(key, [ordinal]);
+  };
+  const indexServer = (server: DuplicateCandidate, identity: ReturnType<typeof serverIdentity>) => {
+    const ordinal = indexed.length;
+    indexed.push({ server, identity });
+    const tier = tierKey(server);
+    add(exact, `${tier}\0${identity.exact}`, ordinal);
+    if (identity.endpoint) add(endpoint, `${tier}\0${identity.endpoint}`, ordinal);
+    if (identity.host) add(host, `${tier}\0${identity.host}`, ordinal);
+    if (identity.credential && identity.host) add(credential, `${tier}\0${identity.host}\0${identity.credential}`, ordinal);
+  };
+  for (const server of existing) indexServer(server, serverIdentity(server));
   const matches: DuplicateMatch[] = [];
   for (const server of incoming) {
     const identity = serverIdentity(server);
-    for (const other of indexed) {
+    const tier = tierKey(server);
+    const candidateOrdinals = new Set<number>();
+    const collect = (index: Map<string, number[]>, key: string) => {
+      for (const ordinal of index.get(key) ?? []) candidateOrdinals.add(ordinal);
+    };
+    collect(exact, `${tier}\0${identity.exact}`);
+    if (identity.endpoint) collect(endpoint, `${tier}\0${identity.endpoint}`);
+    if (identity.host) collect(host, `${tier}\0${identity.host}`);
+    if (identity.credential && identity.host) collect(credential, `${tier}\0${identity.host}\0${identity.credential}`);
+    // The old implementation emitted matches in catalog order. Preserve that
+    // order while avoiding a full comparison against unrelated servers.
+    const orderedOrdinals = [...candidateOrdinals].sort((a, b) => a - b);
+    for (const ordinal of orderedOrdinals) {
+      const other = indexed[ordinal];
       if (server.id && server.id === other.server.id) continue;
-      // Free and Premium are separate catalogs; an identical profile in the
-      // other tier is not a duplicate for this candidate.
-      if (Boolean(server.isPremium) !== Boolean(other.server.isPremium)) continue;
       if (identity.exact === other.identity.exact) {
         matches.push({ incoming: server.name, existing: other.server.name, kind: "duplicate" });
         continue;
@@ -93,7 +124,7 @@ export function findServerDuplicates(incoming: DuplicateCandidate[], existing: D
         matches.push({ incoming: server.name, existing: other.server.name, kind: "shared-credential" });
       }
     }
-    indexed.push({ server, identity });
+    indexServer(server, identity);
   }
   return matches;
 }

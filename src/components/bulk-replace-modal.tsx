@@ -102,7 +102,7 @@ export function BulkReplaceModal({
         rawConfig: meta.rawConfig,
         host: meta.host,
         port: meta.port,
-        isEnabled: true,
+        isEnabled: targetServer?.isEnabled ?? true,
         options,
       };
     });

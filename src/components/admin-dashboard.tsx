@@ -3100,7 +3100,7 @@ export function AdminDashboard() {
               <RoutingRulesPanel api={api} busy={busy} setBusy={setBusy} setMsg={setMsg} />
             ) : tab === "users" ? (
               <ActiveUsersPanel api={api} setMsg={setMsg} />
-            ) : tab === "premium" ? <PremiumPanel /> : tab === "safety" ? (
+            ) : tab === "premium" ? <PremiumPanel catalog={servers} onCatalogChange={() => load(false)} /> : tab === "safety" ? (
               <><JumpJumpPanel /><JumpJumpPanel provider="Lantern" /><AccessPolicyPanel api={api} busy={busy} setBusy={setBusy} setMsg={setMsg} /></>
             ) : tab !== "bulk" ? (
               <div className={`${styles.formPanel} rounded-2xl border p-4`}>

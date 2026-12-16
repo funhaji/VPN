@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
 import { deleteServer, getServer, updateServer } from "@/lib/db";
-import { savePremiumServer } from "@/lib/premium-service";
-import { premiumDb } from "@/lib/premium-db";
+import { savePremiumServer, savePremiumServers } from "@/lib/premium-service";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 
 import { decryptConfig, encryptConfig } from "@/lib/crypto";
@@ -80,9 +79,9 @@ export async function PATCH(
     }
 
     const data = parsed.data;
+    const current = await getServer(id);
+    if (!current) return NextResponse.json({ error: "Not found" }, { status: 404 });
     if (data.rawConfig !== undefined || data.host !== undefined || data.port !== undefined || data.protocol !== undefined || data.isPremium !== undefined) {
-      const current = await getServer(id);
-      if (!current) return NextResponse.json({ error: "Not found" }, { status: 404 });
       const matches = await checkServerDuplicates([{
         id, name: data.name ?? current.name, protocol: data.protocol ?? current.protocol,
         host: data.host ?? current.host, port: data.port ?? current.port,
@@ -110,23 +109,14 @@ export async function PATCH(
       updateInput.encryptedConfig = encryptConfig(data.rawConfig);
     }
 
+    if (current.isPremium && data.isPremium === false) await savePremiumServers([], [id]);
     await updateServer(id, updateInput);
-    if (data.isPremium !== undefined) {
-      if (!data.isPremium) {
-        try { await premiumDb()`DELETE FROM premium_servers WHERE id = ${id}`; } catch (premiumError) {
-          console.error("Failed to remove premium mirror:", premiumError);
-        }
-      } else {
-        try {
-          const record = await getServer(id);
-          const raw = record ? decryptConfig(record.encryptedConfig) : "";
-          if (record) await savePremiumServer({ id, name: record.name, country: record.country, node: "default", rawConfig: raw });
-        } catch (premiumError) {
-          console.error("Failed to register premium server:", premiumError);
-        }
-      }
-    }
     revalidateServerCatalog();
+    if (data.isPremium ?? current.isPremium) {
+      await savePremiumServer({ id, name: data.name ?? current.name, country: safeCountry ?? current.country,
+        enabled: data.isEnabled ?? current.isEnabled, node: data.premiumNode ?? "default",
+        rawConfig: data.rawConfig ?? decryptConfig(current.encryptedConfig) });
+    }
     return NextResponse.json({ ok: true });
   } catch {
     return NextResponse.json({ error: "Request failed" }, { status: 500 });
@@ -148,6 +138,8 @@ export async function DELETE(
   if (!id) {
     return NextResponse.json({ error: "Invalid id" }, { status: 400 });
   }
+  const current = await getServer(id);
+  if (current?.isPremium) await savePremiumServers([], [id]);
   await deleteServer(id);
   revalidateServerCatalog();
   return NextResponse.json({ ok: true });

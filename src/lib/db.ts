@@ -946,6 +946,17 @@ export const setServersEnabledByIds = async (ids: string[], isEnabled: boolean):
   return rows.length;
 };
 
+export const setServersPremiumByIds = async (ids: string[], isPremium: boolean): Promise<number> => {
+  if (ids.length === 0) return 0;
+  const rows = (await queryWrite`
+    UPDATE vpn_servers
+    SET is_premium = ${isPremium}, updated_at = NOW()
+    WHERE id = ANY(${ids}::uuid[])
+    RETURNING id;
+  `) as Array<{ id: string }>;
+  return rows.length;
+};
+
 export const deleteServersByIds = async (ids: string[]): Promise<number> => {
   if (ids.length === 0) return 0;
   const rows = (await queryWrite`
@@ -1354,10 +1365,10 @@ export const reconcileServersToNeon = async (): Promise<{ serversCloned: number 
   for (const s of supaServers) {
     await executeSql("neon")`
       INSERT INTO vpn_servers (
-        id, name, protocol, host, port, country, is_enabled, options_json,
+        id, name, protocol, host, port, country, is_enabled, is_premium, options_json,
         config_cipher, config_salt, config_iv, config_tag, config_version, sort_order, created_at, updated_at
       ) VALUES (
-        ${s.id}, ${s.name}, ${s.protocol}, ${s.host}, ${s.port}, ${s.country}, ${s.is_enabled}, ${s.options_json},
+        ${s.id}, ${s.name}, ${s.protocol}, ${s.host}, ${s.port}, ${s.country}, ${s.is_enabled}, ${s.is_premium ?? false}, ${s.options_json},
         ${s.config_cipher}, ${s.config_salt}, ${s.config_iv}, ${s.config_tag}, ${s.config_version}, ${s.sort_order}, ${s.created_at}, ${s.updated_at}
       ) ON CONFLICT (id) DO UPDATE SET
         name = EXCLUDED.name,
@@ -1366,6 +1377,7 @@ export const reconcileServersToNeon = async (): Promise<{ serversCloned: number 
         port = EXCLUDED.port,
         country = EXCLUDED.country,
         is_enabled = EXCLUDED.is_enabled,
+        is_premium = EXCLUDED.is_premium,
         options_json = EXCLUDED.options_json,
         config_cipher = EXCLUDED.config_cipher,
         config_salt = EXCLUDED.config_salt,
@@ -1511,10 +1523,10 @@ export const syncDatabases = async (
       if (strat === "overwrite") {
         await executeSql(tgt)`
           INSERT INTO vpn_servers (
-            id, name, protocol, host, port, country, is_enabled, options_json,
+            id, name, protocol, host, port, country, is_enabled, is_premium, options_json,
             config_cipher, config_salt, config_iv, config_tag, config_version, sort_order, created_at, updated_at
           ) VALUES (
-            ${s.id}, ${s.name}, ${s.protocol}, ${s.host}, ${s.port}, ${s.country}, ${s.is_enabled}, ${s.options_json},
+            ${s.id}, ${s.name}, ${s.protocol}, ${s.host}, ${s.port}, ${s.country}, ${s.is_enabled}, ${s.is_premium ?? false}, ${s.options_json},
             ${s.config_cipher}, ${s.config_salt}, ${s.config_iv}, ${s.config_tag}, ${s.config_version}, ${s.sort_order}, ${s.created_at}, ${s.updated_at}
           ) ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
@@ -1523,6 +1535,7 @@ export const syncDatabases = async (
             port = EXCLUDED.port,
             country = EXCLUDED.country,
             is_enabled = EXCLUDED.is_enabled,
+            is_premium = EXCLUDED.is_premium,
             options_json = EXCLUDED.options_json,
             config_cipher = EXCLUDED.config_cipher,
             config_salt = EXCLUDED.config_salt,
@@ -1535,10 +1548,10 @@ export const syncDatabases = async (
       } else {
         await executeSql(tgt)`
           INSERT INTO vpn_servers (
-            id, name, protocol, host, port, country, is_enabled, options_json,
+            id, name, protocol, host, port, country, is_enabled, is_premium, options_json,
             config_cipher, config_salt, config_iv, config_tag, config_version, sort_order, created_at, updated_at
           ) VALUES (
-            ${s.id}, ${s.name}, ${s.protocol}, ${s.host}, ${s.port}, ${s.country}, ${s.is_enabled}, ${s.options_json},
+            ${s.id}, ${s.name}, ${s.protocol}, ${s.host}, ${s.port}, ${s.country}, ${s.is_enabled}, ${s.is_premium ?? false}, ${s.options_json},
             ${s.config_cipher}, ${s.config_salt}, ${s.config_iv}, ${s.config_tag}, ${s.config_version}, ${s.sort_order}, ${s.created_at}, ${s.updated_at}
           ) ON CONFLICT (id) DO NOTHING;
         `;

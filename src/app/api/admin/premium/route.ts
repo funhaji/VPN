@@ -1,7 +1,9 @@
 import { NextRequest } from "next/server";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
-import { deletePremiumSubscription, editPremiumSubscription, issuePremium, removePremiumDevice, resetDeviceTrial, rotatePremiumKey, savePremiumServer, unblockDevice } from "@/lib/premium-service";
+import { deletePremiumSubscription, editPremiumSubscription, issuePremium, removePremiumDevice, resetDeviceTrial, rotatePremiumKey, savePremiumServer, savePremiumServers, unblockDevice } from "@/lib/premium-service";
+import { getServer, listServers, updateServerEnabled } from "@/lib/db";
+import { decryptConfig } from "@/lib/crypto";
 import { PremiumError } from "@/lib/premium-proof";
 import { z } from "zod";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
@@ -66,6 +68,7 @@ const schema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("remove-device"), id: z.string().uuid(), deviceHash: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }),
   z.object({ action: z.literal("reset-trial"), deviceHash: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }),
   z.object({ action: z.literal("toggle-server"), id: z.string().uuid(), enabled: z.boolean() }),
+  z.object({ action: z.literal("sync-servers") }),
   z.object({ action: z.literal("unblock-device"), deviceHash: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }),
 ]);
 export async function POST(request: NextRequest) {
@@ -102,11 +105,24 @@ export async function POST(request: NextRequest) {
     if (input.action === "remove-device") return Response.json(await removePremiumDevice(input.id, input.deviceHash), { headers });
     if (input.action === "reset-trial") return Response.json(await resetDeviceTrial(input.deviceHash), { headers });
     if (input.action === "server") await savePremiumServer(input);
-    if (input.action === "toggle-server") await premiumDb().begin(async tx => {
-      await tx`UPDATE premium_servers SET enabled = ${input.enabled} WHERE id = ${input.id}`;
-      await tx`INSERT INTO premium_security_logs(event, detail)
-        VALUES('admin_server_toggled', ${`Private server ${input.id} ${input.enabled ? "enabled" : "disabled"}`})`;
-    });
+    if (input.action === "sync-servers") {
+      const catalog = (await listServers(false)).filter(server => server.isPremium);
+      // A missing catalog ID can also be a legitimate private-only import.
+      // Preserve those rows and any prior explicit disables in the Premium panel.
+      const disabled = new Set((await premiumDb()`SELECT id FROM premium_servers WHERE enabled = FALSE`).map(row => row.id));
+      await savePremiumServers(catalog.map(server => ({ id: server.id, name: server.name, country: server.country,
+        node: "default", enabled: server.isEnabled && !disabled.has(server.id), rawConfig: decryptConfig(server.encryptedConfig) })));
+      return Response.json({ ok: true, synced: catalog.length }, { headers });
+    }
+    if (input.action === "toggle-server") {
+      const catalogServer = await getServer(input.id);
+      if (catalogServer?.isPremium) await updateServerEnabled(input.id, input.enabled);
+      await premiumDb().begin(async tx => {
+        await tx`UPDATE premium_servers SET enabled = ${input.enabled} WHERE id = ${input.id}`;
+        await tx`INSERT INTO premium_security_logs(event, detail)
+          VALUES('admin_server_toggled', ${`Private server ${input.id} ${input.enabled ? "enabled" : "disabled"}`})`;
+      });
+    }
     if (input.action === "revoke") await premiumDb().begin(async tx => {
       await tx`UPDATE premium_subscriptions SET revoked_at = NOW() WHERE id = ${input.id}`;
       await tx`INSERT INTO premium_security_logs(subscription_id, event, detail) VALUES(${input.id}, 'admin_revoked', 'Revoked from the admin panel')`;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
-import { createServer, createServers, deleteAllServers, deleteServersByIds, getServer, listServerNamingRows, listServers, renameServers, setAllServersEnabled, setServersEnabledByIds, updateServer } from "@/lib/db";
+import { createServer, createServers, deleteAllServers, deleteServersByIds, getServer, listServerNamingRows, listServers, renameServers, setAllServersEnabled, setServersEnabledByIds, setServersPremiumByIds, updateServer } from "@/lib/db";
 import { encryptConfig, decryptConfig } from "@/lib/crypto";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 import { applyStoredCredentials } from "@/lib/credentials";
@@ -10,10 +10,22 @@ import { serverInputSchema } from "@/lib/validation";
 import { normalizeLocationCode } from "@/lib/countries";
 import { createAutoNamer, namingServersForTier, planLocationRename, type IdentifiedNamingServer } from "@/lib/server-naming";
 import { checkServerDuplicates } from "@/lib/duplicate-check";
+import { findServerDuplicates } from "@/lib/server-duplicates";
 import { savePremiumServer, savePremiumServers } from "@/lib/premium-service";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
 
 export const dynamic = "force-dynamic";
+
+function syncPremiumMirror(server: NonNullable<Awaited<ReturnType<typeof getServer>>>, rawConfig: string): Promise<void> {
+  return savePremiumServer({ id: server.id, name: server.name, country: server.country, node: "default",
+    rawConfig, enabled: server.isEnabled });
+}
+
+async function setPremiumMirrorsEnabled(ids: string[], enabled: boolean): Promise<void> {
+  if (!ids.length) return;
+  await ensurePremiumSchema();
+  await premiumDb()`UPDATE premium_servers SET enabled = ${enabled} WHERE id = ANY(${ids}::uuid[])`;
+}
 
 const revalidateServerCatalog = (): void => {
   revalidatePath("/api/servers");
@@ -52,10 +64,11 @@ const normalizeEndpoint = (
   return { host, port };
 };
 
-async function findTierChangeDuplicates(ids: string[], isPremium: boolean) {
+function findTierChangeDuplicates(ids: string[], isPremium: boolean, servers: Awaited<ReturnType<typeof listServers>>) {
   const candidates = [];
+  const byId = new Map(servers.map(server => [server.id.toLowerCase(), server]));
   for (const id of new Set(ids.filter(value => /^[0-9a-f-]{36}$/i.test(value)).map(value => value.toLowerCase()))) {
-    const server = await getServer(id);
+    const server = byId.get(id);
     if (!server || Boolean(server.isPremium) === isPremium) continue;
     candidates.push({
       id: server.id,
@@ -68,7 +81,11 @@ async function findTierChangeDuplicates(ids: string[], isPremium: boolean) {
     });
   }
   if (!candidates.length) return [];
-  return checkServerDuplicates(candidates, candidates.map(candidate => candidate.id));
+  const excluded = new Set(candidates.map(candidate => candidate.id));
+  const existing = servers.filter(server => !excluded.has(server.id)).map(server => ({
+    ...server, rawConfig: decryptConfig(server.encryptedConfig),
+  }));
+  return findServerDuplicates(candidates, existing);
 }
 
 export async function GET(request: NextRequest) {
@@ -171,7 +188,7 @@ export async function POST(request: NextRequest) {
       await createServers(records);
       const premiumWarnings: string[] = [];
       const premiumRecords = records.flatMap((record, i) => record.isPremium
-        ? [{ id: record.id, name: record.name, country: record.country, node: validServers[i].data.premiumNode ?? "default", rawConfig: validServers[i].data.rawConfig }]
+        ? [{ id: record.id, name: record.name, country: record.country, enabled: record.isEnabled, node: validServers[i].data.premiumNode ?? "default", rawConfig: validServers[i].data.rawConfig }]
         : []);
       if (premiumRecords.length) {
         try {
@@ -220,7 +237,7 @@ export async function POST(request: NextRequest) {
     let premiumWarning: string | undefined;
     if (parsed.data.isPremium) {
       try {
-        await savePremiumServer({ id: serverId, name, country: safeCountry, node: parsed.data.premiumNode ?? "default", rawConfig: parsed.data.rawConfig });
+        await savePremiumServer({ id: serverId, name, country: safeCountry, enabled: parsed.data.isEnabled, node: parsed.data.premiumNode ?? "default", rawConfig: parsed.data.rawConfig });
       } catch (premiumError) {
         console.error("Failed to register premium server:", premiumError);
         premiumWarning = "Server saved, but it could not be registered as premium because the premium database is unavailable. Tick it again via the premium panel once the database is connected.";
@@ -261,9 +278,10 @@ export async function PATCH(request: NextRequest) {
         return NextResponse.json({ error: "Select at least one server" }, { status: 400 });
       }
       const isPremium = (payload as { isPremium?: unknown }).isPremium === true;
-      const duplicates = await findTierChangeDuplicates(
-        payload.ids.filter((id): id is string => typeof id === "string"), isPremium,
-      );
+      const requestedIds = [...new Set(payload.ids.filter((id): id is string => typeof id === "string")
+        .filter(id => /^[0-9a-f-]{36}$/i.test(id)).map(id => id.toLowerCase()))];
+      const catalog = await listServers(false);
+      const duplicates = findTierChangeDuplicates(requestedIds, isPremium, catalog);
       const exact = duplicates.filter(match => match.kind === "duplicate");
       if (exact.length) {
         const tier = isPremium ? "Premium" : "Free";
@@ -272,24 +290,24 @@ export async function PATCH(request: NextRequest) {
           duplicates,
         }, { status: 409 });
       }
-      let updated = 0;
-      for (const rawId of payload.ids) {
-        if (typeof rawId !== "string" || !/^[0-9a-f-]{36}$/i.test(rawId)) continue;
-        await updateServer(rawId, { isPremium });
-        if (!isPremium) {
-          try { await premiumDb()`DELETE FROM premium_servers WHERE id = ${rawId}`; } catch (premiumError) {
-            console.error("Failed to remove premium mirror:", premiumError);
-          }
-        } else {
-          try {
-            const record = await getServer(rawId);
-            const raw = record ? decryptConfig(record.encryptedConfig) : "";
-            if (record) await savePremiumServer({ id: rawId, name: record.name, country: record.country, node: "default", rawConfig: raw });
-          } catch (premiumError) {
-            console.error("Failed to register premium server:", premiumError);
-          }
+      const targetIds = catalog.filter(server => requestedIds.includes(server.id.toLowerCase())).map(server => server.id);
+      if (!targetIds.length) return NextResponse.json({ error: "No servers were updated" }, { status: 400 });
+      if (!isPremium) {
+        await savePremiumServers([], catalog.filter(server => server.isPremium && targetIds.includes(server.id)).map(server => server.id));
+      }
+      const updated = await setServersPremiumByIds(targetIds, isPremium);
+      if (isPremium) {
+        try {
+          const premiumRecords = catalog.filter(server => targetIds.includes(server.id)).map(record => ({
+            id: record.id, name: record.name, country: record.country, node: "default",
+            rawConfig: decryptConfig(record.encryptedConfig), enabled: record.isEnabled,
+          }));
+          await savePremiumServers(premiumRecords);
+        } catch (premiumError) {
+          console.error("Failed to register premium servers:", premiumError);
+          revalidateServerCatalog();
+          return NextResponse.json({ error: "Tier saved, but Premium sync failed. Retry or sync in Premium → Servers." }, { status: 503 });
         }
-        updated += 1;
       }
       if (updated === 0) return NextResponse.json({ error: "No servers were updated" }, { status: 400 });
       revalidateServerCatalog();
@@ -321,6 +339,7 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, rawConfig: nextConfig }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) throw new Error(`Duplicate server: matches ${duplicate.existing}`);
           await updateServer(rawId, { encryptedConfig: encryptConfig(nextConfig) });
+          if (server.isPremium) await syncPremiumMirror(server, nextConfig);
           updated += 1;
         } catch (error) {
           errors.push(
@@ -399,6 +418,7 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, rawConfig: nextConfig }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) continue;
           await updateServer(rawId, { encryptedConfig: encryptConfig(nextConfig) });
+          if (server.isPremium) await syncPremiumMirror(server, nextConfig);
           updated++;
         } catch {}
       }
@@ -424,6 +444,7 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, rawConfig: nextConfig }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) continue;
           await updateServer(rawId, { encryptedConfig: encryptConfig(nextConfig) });
+          if (server.isPremium) await syncPremiumMirror(server, nextConfig);
           updated++;
         } catch {}
       }
@@ -527,6 +548,7 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, host: host || server.host, port: port > 0 ? port : server.port, rawConfig: nextRaw }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) throw new Error(`Duplicate server: matches ${duplicate.existing}`);
           await updateServer(rawId, updatePayload);
+          if (server.isPremium) await syncPremiumMirror(server, nextRaw);
           updated += 1;
         } catch (err) {
           errors.push(`${server.name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -544,7 +566,11 @@ export async function PATCH(request: NextRequest) {
       if (validIds.length === 0) {
         return NextResponse.json({ error: "No valid server IDs provided" }, { status: 400 });
       }
-      const changed = await setServersEnabledByIds(validIds, action === "enable-selected");
+      const requested = new Set(validIds.map(id => id.toLowerCase()));
+      const catalog = await listServerNamingRows();
+      const enabled = action === "enable-selected";
+      await setPremiumMirrorsEnabled(catalog.filter(server => server.isPremium && requested.has(server.id)).map(server => server.id), enabled);
+      const changed = await setServersEnabledByIds(validIds, enabled);
       revalidateServerCatalog();
       return NextResponse.json({ ok: true, changed });
     }
@@ -600,7 +626,10 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Invalid action" }, { status: 400 });
     }
 
-    const changed = await setAllServersEnabled(action === "enable-all");
+    const catalog = await listServerNamingRows();
+    const enabled = action === "enable-all";
+    await setPremiumMirrorsEnabled(catalog.filter(server => server.isPremium).map(server => server.id), enabled);
+    const changed = await setAllServersEnabled(enabled);
     revalidateServerCatalog();
     return NextResponse.json({ ok: true, changed });
   } catch (error) {
@@ -632,11 +661,16 @@ export async function DELETE(request: NextRequest) {
       if (validIds.length === 0) {
         return NextResponse.json({ error: "No valid server IDs provided" }, { status: 400 });
       }
+      const requested = new Set(validIds.map(id => id.toLowerCase()));
+      const catalog = await listServerNamingRows();
+      await savePremiumServers([], catalog.filter(server => server.isPremium && requested.has(server.id)).map(server => server.id));
       const deleted = await deleteServersByIds(validIds);
       revalidateServerCatalog();
       return NextResponse.json({ ok: true, deleted });
     }
 
+    const catalog = await listServerNamingRows();
+    await savePremiumServers([], catalog.filter(server => server.isPremium).map(server => server.id));
     const deleted = await deleteAllServers();
     revalidateServerCatalog();
     return NextResponse.json({ ok: true, deleted });

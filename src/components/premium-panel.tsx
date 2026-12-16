@@ -22,7 +22,10 @@ async function lookupSubscription(key: string, signal: AbortSignal): Promise<Key
   return result;
 }
 
-export function PremiumPanel() {
+export function PremiumPanel({ catalog, onCatalogChange }: {
+  catalog: { id: string; isPremium?: boolean }[]; onCatalogChange: () => Promise<void>;
+}) {
+  const premiumIds = new Set(catalog.filter(server => server.isPremium).map(server => server.id));
   const [data, setData] = useState<{ subscriptions: Subscription[]; servers: Server[]; logs: Log[]; devices: BlockedDevice[]; enrolledDevices: EnrolledDevice[]; bindings: DeviceBinding[]; trialsEnabled: boolean }>();
   const [section, setSection] = useState<"subscriptions" | "servers" | "security">("subscriptions");
   const [subscriptionFilter, setSubscriptionFilter] = useState("all");
@@ -84,7 +87,8 @@ export function PremiumPanel() {
       if (result.key) setIssued(result.key);
       if ("action" in payload && payload.action === "server") { setConfig(""); setName(""); }
       if ("action" in payload && payload.action === "delete-subscription") { setEditingId(""); setIssued(""); }
-      setNotice("Changes saved successfully.");
+      if ("action" in payload && (payload.action === "toggle-server" || payload.action === "sync-servers")) await onCatalogChange();
+      setNotice(typeof result.synced === "number" ? `Synced ${result.synced} Premium catalog entries. Review private or unmatched servers below.` : "Changes saved successfully.");
       await load();
     } catch (e) { setError(e instanceof Error ? e.message : "Operation failed"); }
     finally { setBusy(false); }
@@ -136,7 +140,18 @@ export function PremiumPanel() {
       <h3 className="font-semibold">Add private premium server</h3><div className="grid sm:grid-cols-2 gap-3"><label>Display name<input className={input} required maxLength={70} value={name} onChange={e => setName(e.target.value)} /></label><label>Country<input className={input} required maxLength={80} value={country} onChange={e => setCountry(e.target.value)} /></label></div>
       <label className="block">Private provider config<textarea className={`${input} min-h-32 font-mono`} required value={config} onChange={e => setConfig(e.target.value)} placeholder="Imported share link or JSON profile — encrypted at rest, never published to the free catalog" /></label><button disabled={busy} className={primary}>Add premium server</button>
     </form></details>
-    <div className={card}><h3 className="font-semibold">Premium servers</h3>{data?.servers.map(server => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={server.id}><span className="min-w-0 break-words">{server.name} · {server.country}<small className="block text-slate-400">{server.controller_node} · {server.enabled ? "Enabled" : "Disabled"}</small></span><button className={server.enabled ? secondary : primary} disabled={busy} onClick={() => void action({ action: "toggle-server", id: server.id, enabled: !server.enabled })}>{server.enabled ? "Disable" : "Enable"}</button></div>)}{data && !data.servers.length && <p className="text-sm text-slate-400">No premium servers yet. Add one above or use Premium only in the server editor.</p>}</div>
+    <div className={card}>
+      <h3 className="font-semibold">Premium servers</h3>
+      <p className="text-sm text-slate-400">Sync refreshes Premium entries from the server catalog. Disabled entries stay disabled. Review private or unmatched entries and disable any old replacements.</p>
+      <button className={primary} disabled={busy} onClick={() => void action({ action: "sync-servers" })}>Sync from catalog</button>
+      {data?.servers.map(server => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={server.id}>
+        <span className="min-w-0 break-words">{server.name} · {server.country}
+          <small className="block text-slate-400">{premiumIds.has(server.id) ? "Catalog" : "Private or unmatched"} · {server.controller_node} · {server.enabled ? "Enabled" : "Disabled"} · {server.id}</small>
+        </span>
+        <button className={server.enabled ? secondary : primary} disabled={busy} onClick={() => void action({ action: "toggle-server", id: server.id, enabled: !server.enabled })}>{server.enabled ? "Disable" : "Enable"}</button>
+      </div>)}
+      {data && !data.servers.length && <p className="text-sm text-slate-400">No premium servers yet. Add one above or use Premium only in the server editor.</p>}
+    </div>
     </>}
     {section === "subscriptions" && <div className={card}>
       <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">Subscriptions</h3>

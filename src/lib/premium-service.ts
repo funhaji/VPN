@@ -522,23 +522,25 @@ export async function resetDeviceTrial(deviceHash: string) {
     message: "Trial eligibility follows subscription links. Use Remove device on each linked trial to restore eligibility." };
 }
 
-export async function savePremiumServer(input: { id?: string; name: string; country: string; node: string; rawConfig: string }) {
+export async function savePremiumServer(input: { id?: string; name: string; country: string; node: string; rawConfig: string; enabled?: boolean }) {
   await savePremiumServers([input]);
 }
 
 /** One transaction for the entire mirror batch; never expose templates in audit logs. */
-export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string }[]) {
-  if (!inputs.length) return;
+export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string; enabled?: boolean }[], removedIds: string[] = []) {
+  if (!inputs.length && !removedIds.length) return;
   await ensurePremiumSchema();
   const rows = inputs.map(input => ({ id: input.id ?? randomUUID(), name: input.name, country: input.country,
-    controller_node: input.node, config_json: JSON.stringify(encryptConfig(input.rawConfig)) }));
+    controller_node: input.node, config_json: JSON.stringify(encryptConfig(input.rawConfig)), enabled: input.enabled ?? true }));
   await premiumDb().begin(async tx => {
-    await tx`INSERT INTO premium_servers(id, name, country, controller_node, config_json)
-      SELECT id::uuid, name, country, controller_node, config_json
+    if (removedIds.length) await tx`DELETE FROM premium_servers WHERE id = ANY(${removedIds}::uuid[])`;
+    if (!rows.length) return;
+    await tx`INSERT INTO premium_servers(id, name, country, controller_node, config_json, enabled)
+      SELECT id::uuid, name, country, controller_node, config_json, enabled
       FROM jsonb_to_recordset(${tx.json(rows)}::jsonb)
-        AS incoming(id text, name text, country text, controller_node text, config_json text)
+        AS incoming(id text, name text, country text, controller_node text, config_json text, enabled boolean)
       ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, country = EXCLUDED.country,
-        controller_node = EXCLUDED.controller_node, config_json = EXCLUDED.config_json`;
+        config_json = EXCLUDED.config_json, enabled = EXCLUDED.enabled`;
     await tx`INSERT INTO premium_security_logs(event, detail)
       SELECT 'admin_server_added', 'Private server ' || id || ' added; template is not recorded'
       FROM jsonb_to_recordset(${tx.json(rows.map(({ id }) => ({ id })))}::jsonb) AS incoming(id text)`;

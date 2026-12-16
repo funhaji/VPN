@@ -25,6 +25,8 @@ export const serverInputSchema = z.object({
 
 export const updateServerSchema = serverInputSchema.partial().extend({
   id: z.string().uuid(),
+  isEnabled: z.boolean().optional(),
+  isPremium: z.boolean().optional(),
 });
 
 export type ServerInput = z.infer<typeof serverInputSchema>;

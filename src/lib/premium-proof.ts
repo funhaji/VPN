@@ -67,11 +67,39 @@ export async function authenticatePremium(request: Request, body: string, option
   const [existing] = await sql`SELECT * FROM premium_devices WHERE device_hash = ${deviceHash}`;
   const keyChanged = existing && existing.public_key !== canonicalKey;
   if (settleUsage && !existing) throw new PremiumError("Enrolled device required for usage settlement", 403, "identity_rejected");
-  // A device ID and a proof made by a replacement key are not recovery authority.
-  // This applies to every enrolled identity, regardless of the claimed platform.
-  // Key loss requires separate trusted recovery; /recover only restores bindings
-  // for callers that still possess the enrolled key.
-  if (keyChanged) throw new PremiumError("The original device signing key is required. If it was lost, contact Astro VPN support.", 403, "device_changed");
+  if (keyChanged) {
+    // Reinstall preserves Android ID, but destroys app/Keystore keys. An ID
+    // alone cannot authorize replacement; require a previously bound paid key.
+    const changed = () => new PremiumError("Enter your existing subscription key in Account to restore access after reinstalling. For a trial or a lost subscription key, contact Astro VPN support.", 403, "device_changed");
+    if (platform !== "android" || existing.platform !== platform || !/^and_[a-f0-9]{16}$/.test(device) ||
+        marker !== PREMIUM_MARKER || request.method !== "POST" ||
+        new URL(request.url).pathname !== "/api/premium/redeem") throw changed();
+    let subscriptionKey: string;
+    try {
+      const data = JSON.parse(body);
+      subscriptionKey = typeof data?.key === "string" ? data.key.trim().toUpperCase() : "";
+    } catch { throw changed(); }
+    if (!/^ASTRO-[A-F0-9]{48}$/.test(subscriptionKey)) throw changed();
+    await premiumRateLimit(`key-recovery:${deviceHash}`, 8);
+    await sql.begin(async tx => {
+      const [current] = await tx`SELECT * FROM premium_devices WHERE device_hash = ${deviceHash} FOR UPDATE`;
+      if (!current || current.blocked_at || current.platform !== platform || current.public_key !== existing.public_key) throw changed();
+      const [subscription] = await tx`SELECT s.id FROM premium_subscriptions s
+        WHERE s.key_hash = ${digest(subscriptionKey)} AND s.kind = 'paid' AND s.revoked_at IS NULL
+        AND s.expires_at > NOW() AND s.used_bytes < s.traffic_limit
+        AND (s.id = ${current.active_subscription} OR EXISTS (
+          SELECT 1 FROM premium_redemptions r WHERE r.subscription_id = s.id AND r.device_hash = ${deviceHash}
+        )) FOR UPDATE OF s`;
+      if (!subscription) throw changed();
+      const inserted = await tx`INSERT INTO premium_nonces(device_hash, nonce, expires_at)
+        VALUES(${deviceHash}, ${nonce}, NOW() + INTERVAL '2 minutes') ON CONFLICT DO NOTHING RETURNING nonce`;
+      if (!inserted.length) throw new PremiumError("Replayed request", 409, "replayed");
+      await tx`UPDATE premium_devices SET public_key = ${canonicalKey}, device_id = ${device} WHERE device_hash = ${deviceHash}`;
+      await tx`INSERT INTO premium_security_logs(device_hash, subscription_id, event, detail)
+        VALUES(${deviceHash}, ${subscription.id}, 'android_key_recovered', 'Signing key restored using an existing paid subscription key; identity and accounting history preserved')`;
+    });
+    return { deviceHash, platform, blocked: false };
+  }
   if (existing?.blocked_at && !settleUsage) throw new PremiumError("Device blocked. DM @AstroVPN_Help and send your subscription key privately. Never post it publicly.", 403, "device_blocked");
   await premiumRateLimit(`device:${deviceHash}`, 90);
   // Reject captured proofs before any punitive side effects.
