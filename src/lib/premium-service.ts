@@ -527,12 +527,15 @@ export async function savePremiumServer(input: { id?: string; name: string; coun
 }
 
 /** One transaction for the entire mirror batch; never expose templates in audit logs. */
-export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string; enabled?: boolean }[], removedIds: string[] = []) {
-  if (!inputs.length && !removedIds.length) return;
+export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string; enabled?: boolean }[], removedIds: string[] = [], catalogIds?: string[]) {
+  if (!inputs.length && !removedIds.length && catalogIds === undefined) return;
   await ensurePremiumSchema();
   const rows = inputs.map(input => ({ id: input.id ?? randomUUID(), name: input.name, country: input.country,
     controller_node: input.node, config_json: JSON.stringify(encryptConfig(input.rawConfig)), enabled: input.enabled ?? true }));
   await premiumDb().begin(async tx => {
+    // Legacy catalog mirrors used the default controller; private imports use imported/custom nodes.
+    if (catalogIds !== undefined) await tx`UPDATE premium_servers SET enabled = FALSE
+      WHERE controller_node = 'default' AND enabled = TRUE AND NOT (id = ANY(${catalogIds}::uuid[]))`;
     if (removedIds.length) await tx`DELETE FROM premium_servers WHERE id = ANY(${removedIds}::uuid[])`;
     if (!rows.length) return;
     await tx`INSERT INTO premium_servers(id, name, country, controller_node, config_json, enabled)

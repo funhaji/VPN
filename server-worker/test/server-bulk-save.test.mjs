@@ -151,7 +151,7 @@ test("partial edits keep tier and disabled state; deletion removes only a matchi
   assert.deepEqual(removed, [current.id]);
 });
 
-test("repair sync refreshes only catalog Premium rows, respecting private disables", async () => {
+test("repair sync refreshes catalog Premium rows and reconciles obsolete mirrors, respecting private disables", async () => {
   const source = await readFile(new URL("../../src/app/api/admin/premium/route.ts", import.meta.url), "utf8");
   const calls = [];
   const deps = { z, allowed: () => true, headers: {}, readBoundedBody: async () => '{"action":"sync-servers"}',
@@ -160,8 +160,30 @@ test("repair sync refreshes only catalog Premium rows, respecting private disabl
   const post = new Function(...Object.keys(deps), stripTypeScriptTypes(source.slice(source.indexOf("const schema =")))
     .replace("export async function POST", "return async function POST"))(...Object.values(deps));
   assert.deepEqual(await (await post({})).json(), { ok: true, synced: 2 });
-  assert.equal(calls[0].length, 1, "no private-only rows removed");
+  assert.deepEqual(calls[0][1], [], "no records deleted");
+  assert.deepEqual(calls[0][2], [records[0].id, records[2].id], "current Premium IDs are authoritative for catalog mirrors");
   assert.deepEqual(calls[0][0].map(r => [r.id, r.enabled]), [[records[0].id, false], [records[2].id, true]]);
+});
+
+test("reconciliation disables obsolete catalog mirrors atomically, never private imports or current rows", async () => {
+  const calls = [];
+  const sql = async (parts, ...values) => calls.push({ sql: parts.join("?"), values });
+  sql.json = value => value;
+  let begins = 0;
+  sql.begin = async callback => { begins++; return callback(sql); };
+  const api = createPremium(sql);
+  await api.savePremiumServers([records[0]], [], [records[0].id]);
+  assert.equal(begins, 1);
+  assert.match(calls[0].sql, /UPDATE premium_servers SET enabled = FALSE/);
+  assert.match(calls[0].sql, /controller_node = 'default'/);
+  assert.match(calls[0].sql, /NOT \(id = ANY\(\?::uuid\[\]\)\)/);
+  assert.deepEqual(calls[0].values, [[records[0].id]]);
+  assert.match(calls[1].sql, /INSERT INTO premium_servers/);
+  assert.ok(calls.every(call => !call.sql.includes("DELETE")));
+  calls.length = 0;
+  await api.savePremiumServers([], [], []);
+  assert.equal(begins, 2, "empty authoritative catalog still disables old mirrors");
+  assert.deepEqual(calls[0].values, [[]]);
 });
 
 test("bulk POST keeps tier flags and order, batches only Premium mirrors and reports mirror failures without retrying catalog inserts", async () => {

@@ -107,11 +107,10 @@ export async function POST(request: NextRequest) {
     if (input.action === "server") await savePremiumServer(input);
     if (input.action === "sync-servers") {
       const catalog = (await listServers(false)).filter(server => server.isPremium);
-      // A missing catalog ID can also be a legitimate private-only import.
-      // Preserve those rows and any prior explicit disables in the Premium panel.
+      // Reconcile old default-node mirrors while preserving private imports and explicit disables.
       const disabled = new Set((await premiumDb()`SELECT id FROM premium_servers WHERE enabled = FALSE`).map(row => row.id));
       await savePremiumServers(catalog.map(server => ({ id: server.id, name: server.name, country: server.country,
-        node: "default", enabled: server.isEnabled && !disabled.has(server.id), rawConfig: decryptConfig(server.encryptedConfig) })));
+        node: "default", enabled: server.isEnabled && !disabled.has(server.id), rawConfig: decryptConfig(server.encryptedConfig) })), [], catalog.map(server => server.id));
       return Response.json({ ok: true, synced: catalog.length }, { headers });
     }
     if (input.action === "toggle-server") {

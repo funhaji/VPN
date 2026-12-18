@@ -142,7 +142,7 @@ export function PremiumPanel({ catalog, onCatalogChange }: {
     </form></details>
     <div className={card}>
       <h3 className="font-semibold">Premium servers</h3>
-      <p className="text-sm text-slate-400">Sync refreshes Premium entries from the server catalog. Disabled entries stay disabled. Review private or unmatched entries and disable any old replacements.</p>
+      <p className="text-sm text-slate-400">Sync refreshes Premium entries and disables obsolete catalog mirrors. Private imports are preserved, and disabled entries stay disabled.</p>
       <button className={primary} disabled={busy} onClick={() => void action({ action: "sync-servers" })}>Sync from catalog</button>
       {data?.servers.map(server => <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3" key={server.id}>
         <span className="min-w-0 break-words">{server.name} · {server.country}
