@@ -96,7 +96,7 @@ test("276 Premium mirrors use one transaction, two statements, encrypted templat
   await assert.rejects(createPremium(failing).savePremiumServers(records), /database unavailable/);
 });
 
-test("replacement inherits the selected tier before duplicate checks and atomically swaps only Premium mirrors", async () => {
+test("replacement inherits the selected tier before duplicate checks and uses the synchronized catalog writer", async () => {
   const source = await readFile(new URL("../../src/app/api/admin/servers/bulk-replace/route.ts", import.meta.url), "utf8");
   const calls = [];
   const sql = async (parts, ...values) => calls.push({ sql: parts.join("?"), values });
@@ -120,24 +120,20 @@ test("replacement inherits the selected tier before duplicate checks and atomica
   const response = await post({ json: async () => ({ oldIds: [premium.id, free.id], servers }) });
   assert.equal(response.status, 200);
   for (const rows of [checked, inserted]) assert.deepEqual(rows.map(r => r.isPremium), [true, false]);
-  assert.equal(transactions, 1);
-  assert.match(calls[0].sql, /DELETE FROM premium_servers WHERE id = ANY/);
-  assert.deepEqual(calls[0].values, [[premium.id]]);
-  assert.match(calls[1].sql, /enabled = EXCLUDED.enabled/);
-  assert.deepEqual(calls[1].values[0].map(r => [r.id, r.enabled, JSON.parse(r.config_json).cipherText]),
-    [[newPremium.id, false, `encrypted:${newPremium.rawConfig}`]]);
+  assert.equal(transactions, 0, "routes must not duplicate the catalog writer's reconciliation");
+  assert.equal(calls.length, 0);
 });
 
-test("partial edits keep tier and disabled state; deletion removes only a matching mirror", async () => {
+test("partial edits keep tier and disabled state and delegate synchronization to catalog mutations", async () => {
   const source = await readFile(new URL("../../src/app/api/admin/servers/[id]/route.ts", import.meta.url), "utf8");
   const current = { ...records[0], isEnabled: false };
-  const saved = [], removed = [];
+  const saved = [], removed = [], deleted = [];
   const deps = { updateServerSchema, NextResponse: Response, limitRequest: () => true, isAuthorized: () => true,
     getServer: id => id === current.id ? current : null, checkServerDuplicates: () => [],
     updateServer: (_id, data) => Object.assign(current, Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined))),
     encryptConfig: raw => ({ cipherText: raw }), decryptConfig: config => config.cipherText,
     savePremiumServer: row => saved.push(row), savePremiumServers: (_rows, ids) => removed.push(...ids),
-    deleteServer() {}, revalidatePath() {} };
+    deleteServer(id) { deleted.push(id); }, revalidatePath() {} };
   const api = new Function(...Object.keys(deps), stripTypeScriptTypes(source.slice(source.indexOf("const revalidateServerCatalog")))
     .replaceAll("export ", "") + "; return { PATCH, DELETE };")(...Object.values(deps));
   const context = { params: { id: current.id } };
@@ -145,24 +141,25 @@ test("partial edits keep tier and disabled state; deletion removes only a matchi
     assert.equal((await api.PATCH({ json: async () => data }, context)).status, 200);
     assert.equal(current.isPremium, true);
   }
-  assert.deepEqual(saved.map(r => [r.rawConfig, r.enabled]), [["replacement", false], ["replacement", true], ["replacement", false]]);
+  assert.equal(current.encryptedConfig.cipherText, "replacement");
+  assert.equal(current.isEnabled, false);
+  assert.deepEqual(saved, []);
   await api.DELETE({}, { params: { id: records[5].id } });
   await api.DELETE({}, context);
-  assert.deepEqual(removed, [current.id]);
+  assert.deepEqual(removed, []);
+  assert.deepEqual(deleted, [records[5].id, current.id]);
 });
 
-test("repair sync refreshes catalog Premium rows and reconciles obsolete mirrors, respecting private disables", async () => {
+test("manual repair forces the same automatic reconciliation used by catalog writes", async () => {
   const source = await readFile(new URL("../../src/app/api/admin/premium/route.ts", import.meta.url), "utf8");
   const calls = [];
   const deps = { z, allowed: () => true, headers: {}, readBoundedBody: async () => '{"action":"sync-servers"}',
     ensurePremiumSchema() {}, listServers: () => records.slice(0, 3), decryptConfig: config => config.cipherText,
-    premiumDb: () => async () => [{ id: records[0].id }], savePremiumServers: (...args) => calls.push(args) };
+    premiumDb: () => async () => [], ensurePremiumCatalogSynchronized: async force => { calls.push(force); return { synced: 2 }; } };
   const post = new Function(...Object.keys(deps), stripTypeScriptTypes(source.slice(source.indexOf("const schema =")))
     .replace("export async function POST", "return async function POST"))(...Object.values(deps));
   assert.deepEqual(await (await post({})).json(), { ok: true, synced: 2 });
-  assert.deepEqual(calls[0][1], [], "no records deleted");
-  assert.deepEqual(calls[0][2], [records[0].id, records[2].id], "current Premium IDs are authoritative for catalog mirrors");
-  assert.deepEqual(calls[0][0].map(r => [r.id, r.enabled]), [[records[0].id, false], [records[2].id, true]]);
+  assert.deepEqual(calls, [true]);
 });
 
 test("reconciliation disables obsolete catalog mirrors atomically, never private imports or current rows", async () => {
@@ -186,7 +183,7 @@ test("reconciliation disables obsolete catalog mirrors atomically, never private
   assert.deepEqual(calls[0].values, [[]]);
 });
 
-test("bulk POST keeps tier flags and order, batches only Premium mirrors and reports mirror failures without retrying catalog inserts", async () => {
+test("bulk POST keeps tier flags and order and never reports success after synchronized catalog writes fail", async () => {
   const source = stripTypeScriptTypes(route.slice(route.indexOf("export async function POST"), route.indexOf("export async function PATCH")))
     .replace("export async function POST", "return async function POST");
   for (const fail of [false, true]) {
@@ -197,16 +194,21 @@ test("bulk POST keeps tier flags and order, batches only Premium mirrors and rep
       "savePremiumServers", "revalidateServerCatalog", "console", source)(Response, () => true, () => true,
       { safeParse: data => ({ success: true, data }) }, async () => [], async () => assert.fail("no naming requested"),
       data => ({ host: data.host, port: data.port }), value => value, () => records[id++].id, raw => ({ cipherText: raw }),
-      async rows => calls.push(["catalog", rows]), async rows => { calls.push(["premium", rows]); if (fail) throw new Error("unavailable"); },
+      async rows => { calls.push(["catalog", rows]); if (fail) throw new Error("Premium sync unavailable"); }, async () => assert.fail("route must not duplicate reconciliation"),
       () => calls.push(["invalidate"]), { error() {} });
     const response = await post(new Request("https://example.test/api/admin/servers", { method: "POST", body: JSON.stringify({ servers: records }) }));
-    assert.equal(response.status, 200);
+    assert.equal(response.status, fail ? 500 : 200);
     const body = await response.json();
+    assert.deepEqual(calls[0][1].map(row => row.isPremium), records.map(row => row.isPremium));
+    if (fail) {
+      assert.deepEqual(calls.map(([name]) => name), ["catalog"]);
+      assert.ok(body.error);
+      continue;
+    }
     assert.equal(body.count, 276);
     assert.deepEqual(body.names, records.map(row => row.name));
-    assert.deepEqual(calls.map(([name]) => name), ["catalog", "premium", "invalidate"]);
-    assert.deepEqual(calls[1][1].map(row => row.name), records.filter(row => row.isPremium).map(row => row.name));
-    assert.equal(body.premiumWarnings?.length ?? 0, fail ? 138 : 0);
+    assert.deepEqual(calls.map(([name]) => name), ["catalog", "invalidate"]);
+    assert.equal(body.premiumWarnings, undefined);
   }
 });
 

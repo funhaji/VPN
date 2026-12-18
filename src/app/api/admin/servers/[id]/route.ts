@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
 import { deleteServer, getServer, updateServer } from "@/lib/db";
-import { savePremiumServer, savePremiumServers } from "@/lib/premium-service";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 
 import { decryptConfig, encryptConfig } from "@/lib/crypto";
@@ -109,14 +108,8 @@ export async function PATCH(
       updateInput.encryptedConfig = encryptConfig(data.rawConfig);
     }
 
-    if (current.isPremium && data.isPremium === false) await savePremiumServers([], [id]);
     await updateServer(id, updateInput);
     revalidateServerCatalog();
-    if (data.isPremium ?? current.isPremium) {
-      await savePremiumServer({ id, name: data.name ?? current.name, country: safeCountry ?? current.country,
-        enabled: data.isEnabled ?? current.isEnabled, node: data.premiumNode ?? "default",
-        rawConfig: data.rawConfig ?? decryptConfig(current.encryptedConfig) });
-    }
     return NextResponse.json({ ok: true });
   } catch {
     return NextResponse.json({ error: "Request failed" }, { status: 500 });
@@ -138,8 +131,6 @@ export async function DELETE(
   if (!id) {
     return NextResponse.json({ error: "Invalid id" }, { status: 400 });
   }
-  const current = await getServer(id);
-  if (current?.isPremium) await savePremiumServers([], [id]);
   await deleteServer(id);
   revalidateServerCatalog();
   return NextResponse.json({ ok: true });

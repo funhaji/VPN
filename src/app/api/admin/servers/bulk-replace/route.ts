@@ -9,7 +9,6 @@ import { serverInputSchema } from "@/lib/validation";
 import { normalizeLocationCode } from "@/lib/countries";
 import { z } from "zod";
 import { checkServerDuplicates } from "@/lib/duplicate-check";
-import { savePremiumServers } from "@/lib/premium-service";
 
 export const dynamic = "force-dynamic";
 
@@ -89,16 +88,7 @@ export async function POST(request: NextRequest) {
     });
 
     const result = await replaceServers(oldIds, itemsToInsert);
-    const premiumRecords = itemsToInsert.flatMap((item, index) => item.isPremium ? [{
-      id: item.id, name: item.name, country: item.country, enabled: item.isEnabled,
-      node: servers[index].premiumNode ?? "default", rawConfig: servers[index].rawConfig,
-    }] : []);
     revalidateServerCatalog();
-    try { await savePremiumServers(premiumRecords, oldIds.filter(id => catalog.get(id)!.isPremium)); }
-    catch (error) {
-      console.error("Failed to refresh replacement premium mirrors:", error);
-      return NextResponse.json({ error: "Catalog replaced, but Premium sync failed. Reload and sync in Premium → Servers." }, { status: 503 });
-    }
     return NextResponse.json({ ok: true, ...result });
   } catch (error) {
     return NextResponse.json(

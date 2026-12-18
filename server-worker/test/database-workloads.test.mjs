@@ -4,10 +4,11 @@ import { readFile } from "node:fs/promises";
 import ts from "typescript";
 
 const source = await readFile(new URL("../../src/lib/db.ts", import.meta.url), "utf8");
-function load({ supabase = true, neon = true, failDevice = false, resultFor } = {}) {
+function load({ supabase = true, neon = true, failDevice = false, failCatalogProvider, resultFor } = {}) {
   const calls = [];
   const client = provider => Object.assign(async (strings) => {
     const sql = strings.join("?"); calls.push({ provider, sql });
+    if (provider === failCatalogProvider && sql.includes("vpn_servers")) throw new Error("catalog authority offline");
     if (failDevice && sql.includes("INSERT INTO client_devices")) throw new Error("offline");
     if (resultFor) return resultFor(sql);
     if (sql.includes("COUNT(*)")) return [{ count: provider === "neon" ? 0 : 1, max_updated: null }];
@@ -19,6 +20,7 @@ function load({ supabase = true, neon = true, failDevice = false, resultFor } = 
     if (name === "@neondatabase/serverless") return { neon: () => client("neon") };
     if (name === "postgres") return { default: () => client("supabase") };
     if (name === "@/lib/env") return env;
+    if (name === "@/lib/premium-catalog-sync") return { mutatePremiumCatalog: mutation => mutation() };
     if (name === "next/cache") return { revalidateTag() {} };
     return {};
   };
@@ -87,4 +89,19 @@ test("catalog edits still mirror to both providers", async () => {
   const { db, calls } = load();
   await db.queryWrite`UPDATE vpn_servers SET name = ${"changed"}`;
   assert.deepEqual(calls.map(c => c.provider).sort(), ["neon", "supabase"]);
+});
+
+test("catalog writes require the authority; replica failure cannot roll back an authoritative write", async () => {
+  const unavailable = load({ failCatalogProvider: "supabase" });
+  await assert.rejects(unavailable.db.queryWrite`UPDATE vpn_servers SET name = ${"changed"}`, /catalog authority offline/);
+  assert.deepEqual(unavailable.calls.map(c => c.provider), ["supabase"]);
+  const replicaOffline = load({ failCatalogProvider: "neon" });
+  await replicaOffline.db.queryWrite`UPDATE vpn_servers SET name = ${"changed"}`;
+  assert.deepEqual(replicaOffline.calls.map(c => c.provider), ["supabase", "neon"]);
+});
+
+test("Premium reconciliation never substitutes a stale replica for its catalog authority", async () => {
+  const { db, calls } = load({ failCatalogProvider: "supabase" });
+  await assert.rejects(db.listPremiumCatalogSource(), /catalog authority offline/);
+  assert.deepEqual(calls.map(c => c.provider), ["supabase"]);
 });

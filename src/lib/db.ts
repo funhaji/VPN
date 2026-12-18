@@ -367,10 +367,15 @@ export const queryDeviceRead = <T = unknown>(
 
 const queryDeviceWrite = queryDeviceRead;
 
-export const queryWrite = <T = unknown>(
+export const queryWrite = async <T = unknown>(
   strings: TemplateStringsArray,
   ...values: unknown[]
-): Promise<T[]> => writeToProviders<T>(true, strings, values);
+): Promise<T[]> => {
+  const mutation = /\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+vpn_servers\b/i.test(strings.join("?"));
+  if (!mutation) return writeToProviders<T>(true, strings, values);
+  const { mutatePremiumCatalog } = await import("@/lib/premium-catalog-sync");
+  return mutatePremiumCatalog(() => writeToProviders<T>(true, strings, values));
+};
 
 /** Write that does NOT invalidate the public server catalog (e.g. heartbeats). */
 export const queryWriteNoInvalidate = <T = unknown>(
@@ -388,6 +393,19 @@ const writeToProviders = async <T = unknown>(
     throw new Error("No database configured (neither Neon nor Supabase URL provided)");
   }
 
+  const catalogMutation = /\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+vpn_servers\b/i.test(strings.join("?"));
+  // Catalog reconciliation reads this authority, never a failover replica.
+  if (catalogMutation) {
+    const primary = configured[0];
+    const result = await executeOnProvider<T>(primary, strings, values);
+    const replicas = configured.slice(1);
+    await Promise.all(replicas.map(async provider => {
+      try { await executeOnProvider<T>(provider, strings, values); }
+      catch (error) { markProviderError(provider, error); }
+    }));
+    if (invalidate) invalidateServerCatalogCache();
+    return result;
+  }
   // Always attempt writes to all configured providers unless quota-limited
   const nonQuotaTargets = configured.filter((p) => !isProviderQuotaLimited(p));
   const targets = nonQuotaTargets.length > 0 ? nonQuotaTargets : configured;
@@ -613,6 +631,13 @@ export const listServers = async (enabledOnly: boolean, freeOnly = false): Promi
     `) as DatabaseServer[];
   const mapped = rows.map((row) => mapServer(row));
   return freeOnly ? mapped.filter((server) => !server.isPremium) : mapped;
+};
+
+export const listPremiumCatalogSource = async (): Promise<ServerRecord[]> => {
+  const provider = getConfiguredProviders()[0];
+  if (!provider) throw new Error("No catalog database configured");
+  const rows = await executeSql<DatabaseServer>(provider)`SELECT * FROM vpn_servers ORDER BY id`;
+  return rows.map(mapServer);
 };
 
 export const listServerNamingRows = async () => {

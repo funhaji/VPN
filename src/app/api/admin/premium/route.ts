@@ -1,9 +1,9 @@
 import { NextRequest } from "next/server";
 import { isAuthorized, limitRequest } from "@/lib/auth";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
-import { deletePremiumSubscription, editPremiumSubscription, issuePremium, removePremiumDevice, resetDeviceTrial, rotatePremiumKey, savePremiumServer, savePremiumServers, unblockDevice } from "@/lib/premium-service";
-import { getServer, listServers, updateServerEnabled } from "@/lib/db";
-import { decryptConfig } from "@/lib/crypto";
+import { deletePremiumSubscription, editPremiumSubscription, issuePremium, removePremiumDevice, resetDeviceTrial, rotatePremiumKey, savePremiumServer, unblockDevice } from "@/lib/premium-service";
+import { ensurePremiumCatalogSynchronized } from "@/lib/premium-catalog-sync";
+import { getServer, updateServerEnabled } from "@/lib/db";
 import { PremiumError } from "@/lib/premium-proof";
 import { z } from "zod";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
@@ -106,18 +106,19 @@ export async function POST(request: NextRequest) {
     if (input.action === "reset-trial") return Response.json(await resetDeviceTrial(input.deviceHash), { headers });
     if (input.action === "server") await savePremiumServer(input);
     if (input.action === "sync-servers") {
-      const catalog = (await listServers(false)).filter(server => server.isPremium);
-      // Reconcile old default-node mirrors while preserving private imports and explicit disables.
-      const disabled = new Set((await premiumDb()`SELECT id FROM premium_servers WHERE enabled = FALSE`).map(row => row.id));
-      await savePremiumServers(catalog.map(server => ({ id: server.id, name: server.name, country: server.country,
-        node: "default", enabled: server.isEnabled && !disabled.has(server.id), rawConfig: decryptConfig(server.encryptedConfig) })), [], catalog.map(server => server.id));
-      return Response.json({ ok: true, synced: catalog.length }, { headers });
+      return Response.json({ ok: true, ...await ensurePremiumCatalogSynchronized(true) }, { headers });
     }
     if (input.action === "toggle-server") {
       const catalogServer = await getServer(input.id);
-      if (catalogServer?.isPremium) await updateServerEnabled(input.id, input.enabled);
+      if (catalogServer) {
+        if (!catalogServer.isPremium) throw new PremiumError("Server is no longer Premium. Reload the catalog.", 409);
+        await updateServerEnabled(input.id, input.enabled);
+        return Response.json({ ok: true }, { headers });
+      }
       await premiumDb().begin(async tx => {
-        await tx`UPDATE premium_servers SET enabled = ${input.enabled} WHERE id = ${input.id}`;
+        const [server] = await tx`UPDATE premium_servers SET enabled = ${input.enabled}
+          WHERE id = ${input.id} AND controller_node <> 'default' RETURNING id`;
+        if (!server) throw new PremiumError("Server is no longer in the catalog. Reload the server list.", 409);
         await tx`INSERT INTO premium_security_logs(event, detail)
           VALUES('admin_server_toggled', ${`Private server ${input.id} ${input.enabled ? "enabled" : "disabled"}`})`;
       });

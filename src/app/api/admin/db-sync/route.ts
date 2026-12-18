@@ -6,6 +6,7 @@ import {
   type SyncEntityOptions,
 } from "@/lib/db";
 import { isAuthorized, limitRequest } from "@/lib/auth";
+import { mutatePremiumCatalog } from "@/lib/premium-catalog-sync";
 
 export const dynamic = "force-dynamic";
 
@@ -55,7 +56,7 @@ export async function POST(request: NextRequest) {
       target = source === "supabase" ? "neon" : "supabase";
     }
 
-    const synced = await syncDatabases(source, target, body.options);
+    const synced = await mutatePremiumCatalog(() => syncDatabases(source, target, body.options));
     return NextResponse.json({ ok: true, source, target, synced });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

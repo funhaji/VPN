@@ -527,12 +527,12 @@ export async function savePremiumServer(input: { id?: string; name: string; coun
 }
 
 /** One transaction for the entire mirror batch; never expose templates in audit logs. */
-export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string; enabled?: boolean }[], removedIds: string[] = [], catalogIds?: string[]) {
+export async function savePremiumServers(inputs: { id?: string; name: string; country: string; node: string; rawConfig: string; enabled?: boolean }[], removedIds: string[] = [], catalogIds?: string[], transaction?: TransactionSql) {
   if (!inputs.length && !removedIds.length && catalogIds === undefined) return;
   await ensurePremiumSchema();
   const rows = inputs.map(input => ({ id: input.id ?? randomUUID(), name: input.name, country: input.country,
     controller_node: input.node, config_json: JSON.stringify(encryptConfig(input.rawConfig)), enabled: input.enabled ?? true }));
-  await premiumDb().begin(async tx => {
+  const save = async (tx: TransactionSql) => {
     // Legacy catalog mirrors used the default controller; private imports use imported/custom nodes.
     if (catalogIds !== undefined) await tx`UPDATE premium_servers SET enabled = FALSE
       WHERE controller_node = 'default' AND enabled = TRUE AND NOT (id = ANY(${catalogIds}::uuid[]))`;
@@ -547,5 +547,7 @@ export async function savePremiumServers(inputs: { id?: string; name: string; co
     await tx`INSERT INTO premium_security_logs(event, detail)
       SELECT 'admin_server_added', 'Private server ' || id || ' added; template is not recorded'
       FROM jsonb_to_recordset(${tx.json(rows.map(({ id }) => ({ id })))}::jsonb) AS incoming(id text)`;
-  });
+  };
+  if (transaction) await save(transaction);
+  else await premiumDb().begin(save);
 }

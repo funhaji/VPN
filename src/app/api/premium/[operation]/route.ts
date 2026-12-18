@@ -5,6 +5,7 @@ import { ensurePremiumSchema } from "@/lib/premium-db";
 import { logoutPremium, premiumAccount, premiumLease, premiumAutoSession, premiumPingCatalog, premiumPingLeases, premiumPreviews, recoverPremium, redeemPremium, reportPremiumUsage } from "@/lib/premium-service";
 import { BodyLimitError, readBoundedBody } from "@/lib/bounded-body";
 import { blockPremiumRequest, enforcePremiumAccess, premiumSourceIp } from "@/lib/premium-access";
+import { ensurePremiumCatalogSynchronized } from "@/lib/premium-catalog-sync";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -46,6 +47,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
     let data;
     try { data = JSON.parse(body); } catch { throw new PremiumError("Invalid JSON", 400, "bad_payload"); }
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new PremiumError("Invalid body", 400, "bad_payload");
+    if (["previews", "ping-catalog", "ping-leases", "lease", "auto-session"].includes(operation)) {
+      await ensurePremiumCatalogSynchronized();
+    }
     if (operation === "account") return Response.json(await premiumAccount(deviceHash), { headers });
     if (operation === "usage") {
       if (typeof data.sessionId !== "string" || !/^[a-f0-9-]{36}$/.test(data.sessionId) || !Number.isSafeInteger(data.totalBytes) || data.totalBytes < 0) throw new PremiumError("Invalid usage report", 400, "invalid_usage");

@@ -158,9 +158,8 @@ test("bulk tier route uses a catalog snapshot and rejects conflicts before any w
     if (conflict) {
       assert.deepEqual(calls.map(call => Array.isArray(call) ? call[0] : call), ["catalog", "check"]);
     } else {
-      assert.deepEqual(calls.filter(call => Array.isArray(call)).map(call => call[0]), ["check", "update", "mirrors"]);
+      assert.deepEqual(calls.filter(call => Array.isArray(call)).map(call => call[0]), ["check", "update"]);
       assert.deepEqual(calls.find(call => Array.isArray(call) && call[0] === "update")[1], rows.map(row => row.id));
-      assert.deepEqual(calls.find(call => Array.isArray(call) && call[0] === "mirrors")[1].map(row => row.rawConfig), ["raw-1", "raw-2"]);
       assert.equal(calls.at(-1), "revalidate");
     }
   }

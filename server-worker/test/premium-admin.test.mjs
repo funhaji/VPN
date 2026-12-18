@@ -92,7 +92,7 @@ const createServersPatch = new Function(
   stripTypeScriptTypes(serversPatchSource).replace("export async function PATCH", "return async function PATCH"),
 );
 
-test("auto-name previews without writes and applies the same plan to catalog and premium rows", async () => {
+test("auto-name previews without writes and applies the plan through the synchronized catalog writer", async () => {
   const freeId = "00000000-0000-0000-0000-000000000001";
   const paidId = "00000000-0000-0000-0000-000000000002";
   const catalog = [
@@ -133,7 +133,7 @@ test("auto-name previews without writes and applies the same plan to catalog and
   assert.equal(applied.status, 200);
   assert.deepEqual(await applied.json(), { ok: true, renamed: 2, unchanged: 0, skipped: 0 });
   const renames = changes.map(({ id, newName }) => ({ id, name: newName }));
-  assert.deepEqual(writes, [["premium", [renames[1]]], ["catalog", renames], ["revalidate"]]);
+  assert.deepEqual(writes, [["catalog", renames], ["revalidate"]]);
 });
 
 const route = await readFile(new URL("../../src/app/api/admin/premium/route.ts", import.meta.url), "utf8");
@@ -141,6 +141,21 @@ const body = route.match(/if \(input.action === "unrevoke"\) await premiumDb\(\)
 assert.ok(body);
 const unrevoke = new (Object.getPrototypeOf(async function () {}).constructor)("tx", "input", "PremiumError", body);
 class PremiumError extends Error { constructor(message, status) { super(message); this.status = status; } }
+
+const toggleBody = route.slice(route.indexOf('if (input.action === "toggle-server")'), route.indexOf('if (input.action === "revoke")'));
+const toggle = new (Object.getPrototypeOf(async function () {}).constructor)("input", "getServer", "updateServerEnabled", "premiumDb", "PremiumError", "headers", toggleBody);
+test("Premium toggle uses the synchronized catalog writer and cannot revive a deleted mirror", async () => {
+  const writes = [];
+  const input = { action: "toggle-server", id: "server", enabled: true };
+  await toggle(input, async () => ({ isPremium: true }), async (...args) => writes.push(args), assert.fail, PremiumError, {});
+  assert.deepEqual(writes, [["server", true]]);
+  await assert.rejects(toggle(input, async () => ({ isPremium: false }), assert.fail, assert.fail, PremiumError, {}), error => error.status === 409);
+  const sql = { begin: callback => callback(async (parts) => {
+    assert.match(parts.join("?"), /controller_node <> 'default' RETURNING id/);
+    return [];
+  }) };
+  await assert.rejects(toggle(input, async () => null, assert.fail, () => sql, PremiumError, {}), error => error.status === 409);
+});
 
 test("admin unrevoke clears only revocation and records an audit event", async () => {
   const calls = [];

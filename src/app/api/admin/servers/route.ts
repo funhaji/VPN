@@ -11,21 +11,9 @@ import { normalizeLocationCode } from "@/lib/countries";
 import { createAutoNamer, namingServersForTier, planLocationRename, type IdentifiedNamingServer } from "@/lib/server-naming";
 import { checkServerDuplicates } from "@/lib/duplicate-check";
 import { findServerDuplicates } from "@/lib/server-duplicates";
-import { savePremiumServer, savePremiumServers } from "@/lib/premium-service";
 import { ensurePremiumSchema, premiumDb } from "@/lib/premium-db";
 
 export const dynamic = "force-dynamic";
-
-function syncPremiumMirror(server: NonNullable<Awaited<ReturnType<typeof getServer>>>, rawConfig: string): Promise<void> {
-  return savePremiumServer({ id: server.id, name: server.name, country: server.country, node: "default",
-    rawConfig, enabled: server.isEnabled });
-}
-
-async function setPremiumMirrorsEnabled(ids: string[], enabled: boolean): Promise<void> {
-  if (!ids.length) return;
-  await ensurePremiumSchema();
-  await premiumDb()`UPDATE premium_servers SET enabled = ${enabled} WHERE id = ANY(${ids}::uuid[])`;
-}
 
 const revalidateServerCatalog = (): void => {
   revalidatePath("/api/servers");
@@ -186,20 +174,8 @@ export async function POST(request: NextRequest) {
         };
       });
       await createServers(records);
-      const premiumWarnings: string[] = [];
-      const premiumRecords = records.flatMap((record, i) => record.isPremium
-        ? [{ id: record.id, name: record.name, country: record.country, enabled: record.isEnabled, node: validServers[i].data.premiumNode ?? "default", rawConfig: validServers[i].data.rawConfig }]
-        : []);
-      if (premiumRecords.length) {
-        try {
-          await savePremiumServers(premiumRecords);
-        } catch (premiumError) {
-          console.error("Failed to register premium servers:", premiumError);
-          premiumWarnings.push(...premiumRecords.map(record => `${record.name}: saved but not registered as premium (premium database unavailable)`));
-        }
-      }
       revalidateServerCatalog();
-      return NextResponse.json({ ok: true, count: records.length, names: records.map((record) => record.name), warnings: duplicates.length > 0 ? duplicates : [] , premiumWarnings: premiumWarnings.length > 0 ? premiumWarnings : undefined });
+      return NextResponse.json({ ok: true, count: records.length, names: records.map((record) => record.name), warnings: duplicates.length > 0 ? duplicates : [] });
     }
 
     const parsed = serverInputSchema.safeParse(payload);
@@ -234,18 +210,8 @@ export async function POST(request: NextRequest) {
       encryptedConfig,
     });
 
-    let premiumWarning: string | undefined;
-    if (parsed.data.isPremium) {
-      try {
-        await savePremiumServer({ id: serverId, name, country: safeCountry, enabled: parsed.data.isEnabled, node: parsed.data.premiumNode ?? "default", rawConfig: parsed.data.rawConfig });
-      } catch (premiumError) {
-        console.error("Failed to register premium server:", premiumError);
-        premiumWarning = "Server saved, but it could not be registered as premium because the premium database is unavailable. Tick it again via the premium panel once the database is connected.";
-      }
-    }
-
     revalidateServerCatalog();
-    return NextResponse.json({ ok: true, name, ...(premiumWarning ? { warning: premiumWarning } : {}) });
+    return NextResponse.json({ ok: true, name });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Request failed" },
@@ -292,23 +258,7 @@ export async function PATCH(request: NextRequest) {
       }
       const targetIds = catalog.filter(server => requestedIds.includes(server.id.toLowerCase())).map(server => server.id);
       if (!targetIds.length) return NextResponse.json({ error: "No servers were updated" }, { status: 400 });
-      if (!isPremium) {
-        await savePremiumServers([], catalog.filter(server => server.isPremium && targetIds.includes(server.id)).map(server => server.id));
-      }
       const updated = await setServersPremiumByIds(targetIds, isPremium);
-      if (isPremium) {
-        try {
-          const premiumRecords = catalog.filter(server => targetIds.includes(server.id)).map(record => ({
-            id: record.id, name: record.name, country: record.country, node: "default",
-            rawConfig: decryptConfig(record.encryptedConfig), enabled: record.isEnabled,
-          }));
-          await savePremiumServers(premiumRecords);
-        } catch (premiumError) {
-          console.error("Failed to register premium servers:", premiumError);
-          revalidateServerCatalog();
-          return NextResponse.json({ error: "Tier saved, but Premium sync failed. Retry or sync in Premium → Servers." }, { status: 503 });
-        }
-      }
       if (updated === 0) return NextResponse.json({ error: "No servers were updated" }, { status: 400 });
       revalidateServerCatalog();
       return NextResponse.json({ ok: true, updated, isPremium });
@@ -339,7 +289,6 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, rawConfig: nextConfig }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) throw new Error(`Duplicate server: matches ${duplicate.existing}`);
           await updateServer(rawId, { encryptedConfig: encryptConfig(nextConfig) });
-          if (server.isPremium) await syncPremiumMirror(server, nextConfig);
           updated += 1;
         } catch (error) {
           errors.push(
@@ -418,7 +367,6 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, rawConfig: nextConfig }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) continue;
           await updateServer(rawId, { encryptedConfig: encryptConfig(nextConfig) });
-          if (server.isPremium) await syncPremiumMirror(server, nextConfig);
           updated++;
         } catch {}
       }
@@ -444,7 +392,6 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, rawConfig: nextConfig }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) continue;
           await updateServer(rawId, { encryptedConfig: encryptConfig(nextConfig) });
-          if (server.isPremium) await syncPremiumMirror(server, nextConfig);
           updated++;
         } catch {}
       }
@@ -548,7 +495,6 @@ export async function PATCH(request: NextRequest) {
           const duplicate = (await checkServerDuplicates([{ ...server, host: host || server.host, port: port > 0 ? port : server.port, rawConfig: nextRaw }], [rawId])).find(match => match.kind === "duplicate");
           if (duplicate) throw new Error(`Duplicate server: matches ${duplicate.existing}`);
           await updateServer(rawId, updatePayload);
-          if (server.isPremium) await syncPremiumMirror(server, nextRaw);
           updated += 1;
         } catch (err) {
           errors.push(`${server.name}: ${err instanceof Error ? err.message : String(err)}`);
@@ -566,10 +512,7 @@ export async function PATCH(request: NextRequest) {
       if (validIds.length === 0) {
         return NextResponse.json({ error: "No valid server IDs provided" }, { status: 400 });
       }
-      const requested = new Set(validIds.map(id => id.toLowerCase()));
-      const catalog = await listServerNamingRows();
       const enabled = action === "enable-selected";
-      await setPremiumMirrorsEnabled(catalog.filter(server => server.isPremium && requested.has(server.id)).map(server => server.id), enabled);
       const changed = await setServersEnabledByIds(validIds, enabled);
       revalidateServerCatalog();
       return NextResponse.json({ ok: true, changed });
@@ -600,18 +543,6 @@ export async function PATCH(request: NextRequest) {
       }
 
       const renames = plan.changes.map((change) => ({ id: change.id, name: change.newName }));
-      const mirrorNames = new Map(premium.filter((server) => premiumIds.has(server.id)).map((server) => [server.id, server.name]));
-      const mirrorRenames = renames.filter(({ id, name }) => mirrorNames.has(id) && mirrorNames.get(id) !== name);
-
-      if (mirrorRenames.length > 0) {
-        // Write the premium copy first so a failed mirror update leaves the catalog rename retryable.
-        const sql = premiumDb();
-        await sql`
-          UPDATE premium_servers AS server SET name = incoming.name
-          FROM jsonb_to_recordset(${sql.json(mirrorRenames)}) AS incoming(id text, name text)
-          WHERE server.id = incoming.id::uuid
-        `;
-      }
       await renameServers(renames);
       if (renames.length > 0) revalidateServerCatalog();
       return NextResponse.json({
@@ -626,9 +557,7 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Invalid action" }, { status: 400 });
     }
 
-    const catalog = await listServerNamingRows();
     const enabled = action === "enable-all";
-    await setPremiumMirrorsEnabled(catalog.filter(server => server.isPremium).map(server => server.id), enabled);
     const changed = await setAllServersEnabled(enabled);
     revalidateServerCatalog();
     return NextResponse.json({ ok: true, changed });
@@ -661,16 +590,11 @@ export async function DELETE(request: NextRequest) {
       if (validIds.length === 0) {
         return NextResponse.json({ error: "No valid server IDs provided" }, { status: 400 });
       }
-      const requested = new Set(validIds.map(id => id.toLowerCase()));
-      const catalog = await listServerNamingRows();
-      await savePremiumServers([], catalog.filter(server => server.isPremium && requested.has(server.id)).map(server => server.id));
       const deleted = await deleteServersByIds(validIds);
       revalidateServerCatalog();
       return NextResponse.json({ ok: true, deleted });
     }
 
-    const catalog = await listServerNamingRows();
-    await savePremiumServers([], catalog.filter(server => server.isPremium).map(server => server.id));
     const deleted = await deleteAllServers();
     revalidateServerCatalog();
     return NextResponse.json({ ok: true, deleted });
