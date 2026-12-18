@@ -39,9 +39,10 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
     await premiumRateLimit(`ip:${digest(ip)}`, 120);
     const body = await readBoundedBody(request, 16_384);
     // Continuity migration verifies both keys; reinstall redemption additionally
-    // requires the paid key previously bound to this Android identity.
+    // requires a valid paid key and atomically reserves its device slot.
     if (operation === "migrate-native") return Response.json(await migratePremiumNative(request, body), { headers });
-    const { deviceHash, blocked } = await authenticatePremium(request, body, { recover: operation === "recover", settleUsage: operation === "usage" });
+    const identity = await authenticatePremium(request, body, { recover: operation === "recover", settleUsage: operation === "usage" });
+    const { deviceHash, blocked } = identity;
     let data;
     try { data = JSON.parse(body); } catch { throw new PremiumError("Invalid JSON", 400, "bad_payload"); }
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new PremiumError("Invalid body", 400, "bad_payload");
@@ -62,6 +63,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ op
       return Response.json(await premiumPreviews(deviceHash), { headers });
     }
     if (operation === "trial" || operation === "redeem") {
+      if (operation === "redeem" && "redeemed" in identity && identity.redeemed) return Response.json(await premiumAccount(deviceHash), { headers });
       if (operation === "redeem" && (typeof data.key !== "string" || !data.key.trim())) throw new PremiumError("Missing subscription key", 403, "bad_payload");
       await premiumRateLimit(`redeem:${deviceHash}`, 8);
       return Response.json(await redeemPremium(deviceHash, typeof data.key === "string" ? data.key.trim().toUpperCase() : "", operation === "trial"), { headers });

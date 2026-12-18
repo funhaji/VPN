@@ -4,11 +4,12 @@ import { readFile } from "node:fs/promises";
 import ts from "typescript";
 
 const source = await readFile(new URL("../../src/lib/db.ts", import.meta.url), "utf8");
-function load({ supabase = true, neon = true, failDevice = false } = {}) {
+function load({ supabase = true, neon = true, failDevice = false, resultFor } = {}) {
   const calls = [];
   const client = provider => Object.assign(async (strings) => {
     const sql = strings.join("?"); calls.push({ provider, sql });
     if (failDevice && sql.includes("INSERT INTO client_devices")) throw new Error("offline");
+    if (resultFor) return resultFor(sql);
     if (sql.includes("COUNT(*)")) return [{ count: provider === "neon" ? 0 : 1, max_updated: null }];
     return [];
   }, { unsafe: async () => { calls.push({ provider, sql: "DDL" }); } });
@@ -37,8 +38,8 @@ test("heartbeats write only Supabase and registration reads the same authority",
 });
 test("a failed heartbeat is retryable, and registration never reads a stale replica", async () => {
   const { db, calls } = load({ failDevice: true });
-  await db.recordClientHeartbeat(payload);
-  await db.recordClientHeartbeat(payload);
+  assert.equal(await db.recordClientHeartbeat(payload), false);
+  assert.equal(await db.recordClientHeartbeat(payload), false);
   assert.deepEqual(calls.map(c => c.provider), ["supabase", "supabase"]);
 });
 test("Neon-only installations retain device support", async () => {
@@ -46,6 +47,34 @@ test("Neon-only installations retain device support", async () => {
   await db.recordClientHeartbeat(payload);
   await db.queryDeviceRead`SELECT 1 FROM client_devices`;
   assert.deepEqual(calls.map(c => c.provider), ["neon", "neon"]);
+});
+
+test("a direct observation bypasses heartbeat debounce without clearing saved geo on ordinary updates", async () => {
+  const { db, calls } = load();
+  await db.recordClientHeartbeat(payload);
+  await db.recordClientHeartbeat({ ...payload, directLocation: { ip: "203.0.113.7", country: "IR" } });
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].sql, /last_direct_ip = COALESCE\(EXCLUDED.last_direct_ip, client_devices.last_direct_ip\)/);
+  assert.match(calls[1].sql, /OR EXCLUDED.location_at IS NOT NULL/);
+});
+
+test("analytics returns the last direct address and counts countries within the active observation window", async () => {
+  const at = "2026-12-18T12:00:00.000Z";
+  const { db, calls } = load({ resultFor: sql => {
+    if (sql.includes("last_direct_country AS country")) return [{ country: "IR", devices: 7 }];
+    if (sql.includes("SELECT device_id, platform")) return [{ device_id: payload.deviceId, platform: "android", app_version: "1.3.4", first_seen: at, last_seen: at, last_direct_ip: "203.0.113.7", last_direct_country: "IR", location_at: at }];
+    if (sql.includes("AS total")) return [{ platform: "android", total: 7, active_24h: 7, active_7d: 7, active_30d: 7 }];
+    return [];
+  } });
+  const report = await db.getClientAnalytics({ platform: "android" });
+  assert.deepEqual(report.countries, [{ country: "IR", devices: 7 }]);
+  assert.equal(report.recentDevices[0].directIp, "203.0.113.7");
+  assert.equal(report.recentDevices[0].country, "IR");
+  assert.equal(report.recentDevices[0].locationAt, at);
+  const countryQuery = calls.find(call => call.sql.includes("last_direct_country AS country")).sql;
+  assert.match(countryQuery, /last_seen >= NOW\(\) - INTERVAL '30 days' AND location_at >= NOW\(\) - INTERVAL '30 days'/);
+  assert.match(countryQuery, /LOWER\(platform\)/);
+  assert.match(countryQuery, /GROUP BY last_direct_country ORDER BY devices DESC, country LIMIT 10/);
 });
 test("status checks do not mutate databases even when catalog counts differ", async () => {
   const { db, calls } = load();

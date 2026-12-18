@@ -69,7 +69,7 @@ export async function authenticatePremium(request: Request, body: string, option
   if (settleUsage && !existing) throw new PremiumError("Enrolled device required for usage settlement", 403, "identity_rejected");
   if (keyChanged) {
     // Reinstall preserves Android ID, but destroys app/Keystore keys. An ID
-    // alone cannot authorize replacement; require a previously bound paid key.
+    // alone cannot authorize replacement; require a valid paid key and a slot.
     const changed = () => new PremiumError("Enter your existing subscription key in Account to restore access after reinstalling. For a trial or a lost subscription key, contact Astro VPN support.", 403, "device_changed");
     if (platform !== "android" || existing.platform !== platform || !/^and_[a-f0-9]{16}$/.test(device) ||
         marker !== PREMIUM_MARKER || request.method !== "POST" ||
@@ -84,21 +84,30 @@ export async function authenticatePremium(request: Request, body: string, option
     await sql.begin(async tx => {
       const [current] = await tx`SELECT * FROM premium_devices WHERE device_hash = ${deviceHash} FOR UPDATE`;
       if (!current || current.blocked_at || current.platform !== platform || current.public_key !== existing.public_key) throw changed();
-      const [subscription] = await tx`SELECT s.id FROM premium_subscriptions s
+      const [subscription] = await tx`SELECT s.* FROM premium_subscriptions s
         WHERE s.key_hash = ${digest(subscriptionKey)} AND s.kind = 'paid' AND s.revoked_at IS NULL
-        AND s.expires_at > NOW() AND s.used_bytes < s.traffic_limit
-        AND (s.id = ${current.active_subscription} OR EXISTS (
-          SELECT 1 FROM premium_redemptions r WHERE r.subscription_id = s.id AND r.device_hash = ${deviceHash}
-        )) FOR UPDATE OF s`;
-      if (!subscription) throw changed();
+        AND (s.expires_at IS NULL OR s.expires_at > NOW()) AND s.used_bytes < s.traffic_limit
+        FOR UPDATE OF s`;
+      if (!subscription) throw new PremiumError("Key is invalid, expired or exhausted", 403, "subscription_invalid");
+      const [claimed] = await tx`SELECT 1 FROM premium_redemptions WHERE subscription_id = ${subscription.id} AND device_hash = ${deviceHash}`;
+      if (!claimed) {
+        const [count] = await tx`SELECT COUNT(*)::int AS count FROM premium_redemptions WHERE subscription_id = ${subscription.id}`;
+        if (count.count >= subscription.device_limit) throw new PremiumError("Subscription device limit reached", 403, "device_limit");
+      }
       const inserted = await tx`INSERT INTO premium_nonces(device_hash, nonce, expires_at)
         VALUES(${deviceHash}, ${nonce}, NOW() + INTERVAL '2 minutes') ON CONFLICT DO NOTHING RETURNING nonce`;
       if (!inserted.length) throw new PremiumError("Replayed request", 409, "replayed");
+      if (!claimed) await tx`INSERT INTO premium_redemptions(subscription_id, device_hash) VALUES(${subscription.id}, ${deviceHash})`;
+      await tx`UPDATE premium_subscriptions SET activated_at = COALESCE(activated_at, NOW()), expires_at = COALESCE(expires_at, NOW() + days * INTERVAL '1 day') WHERE id = ${subscription.id}`;
+      await tx`INSERT INTO premium_redemptions(subscription_id, device_hash)
+        SELECT id, ${deviceHash} FROM premium_subscriptions WHERE id = ${current.active_subscription} AND kind = 'trial'
+        ON CONFLICT (subscription_id, device_hash) DO NOTHING`;
+      await tx`UPDATE premium_devices SET active_subscription = ${subscription.id} WHERE device_hash = ${deviceHash}`;
       await tx`UPDATE premium_devices SET public_key = ${canonicalKey}, device_id = ${device} WHERE device_hash = ${deviceHash}`;
       await tx`INSERT INTO premium_security_logs(device_hash, subscription_id, event, detail)
-        VALUES(${deviceHash}, ${subscription.id}, 'android_key_recovered', 'Signing key restored using an existing paid subscription key; identity and accounting history preserved')`;
+        VALUES(${deviceHash}, ${subscription.id}, 'android_key_recovered', 'Paid key redeemed and signing key restored atomically; identity and accounting history preserved')`;
     });
-    return { deviceHash, platform, blocked: false };
+    return { deviceHash, platform, blocked: false, redeemed: true };
   }
   if (existing?.blocked_at && !settleUsage) throw new PremiumError("Device blocked. DM @AstroVPN_Help and send your subscription key privately. Never post it publicly.", 403, "device_blocked");
   await premiumRateLimit(`device:${deviceHash}`, 90);

@@ -15,13 +15,15 @@ const jwk = keys.publicKey.export({ format: "jwk" });
 const canonical = JSON.stringify({ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y });
 
 const subscriptionKey = `ASTRO-${"A".repeat(48)}`;
-function harness({ blocked = false, replay = false, concurrent = false, platform = "android", enrolled = true, concurrentPlatform = false, linked = true, expired = false, revoked = false, exhausted = false, failAt = null } = {}) {
+function harness({ blocked = false, replay = false, concurrent = false, platform = "android", enrolled = true, concurrentPlatform = false, linked = true, full = false, expired = false, revoked = false, exhausted = false, failAt = null } = {}) {
   const identity = platform === "windows" ? "win_0123456789abcdef0123456789abcdef" : "and_0123456789abcdef";
   const device = { public_key: canonical, platform, blocked_at: blocked ? new Date() : null,
     active_subscription: "expired-trial", trial_claimed_at: "history" };
   const queries = [];
   const revocations = [];
   const events = [];
+  const redemptions = linked ? ["paid"] : [];
+  const subscription = { activated: false };
   let reads = 0;
   const sql = async (strings, ...values) => {
     const query = strings.join("?").replace(/\s+/g, " ").trim();
@@ -32,12 +34,16 @@ function harness({ blocked = false, replay = false, concurrent = false, platform
       if (reads === 2 && concurrentPlatform) device.platform = platform === "android" ? "windows" : "android";
       return enrolled ? [{ ...device }] : [];
     }
-    if (query.startsWith("SELECT s.id FROM premium_subscriptions")) {
-      assert.match(query, /s.kind = 'paid'.*s.revoked_at IS NULL.*s.expires_at > NOW\(\).*s.used_bytes < s.traffic_limit/);
-      assert.match(query, /s.id = \? OR EXISTS.*premium_redemptions.*device_hash = \?/);
+    if (query.startsWith("SELECT s.* FROM premium_subscriptions")) {
+      assert.match(query, /s.kind = 'paid'.*s.revoked_at IS NULL.*s.expires_at IS NULL OR s.expires_at > NOW\(\).*s.used_bytes < s.traffic_limit/);
       assert.match(query, /FOR UPDATE OF s$/);
-      return linked && !expired && !revoked && !exhausted && values.includes(createHash("sha256").update(subscriptionKey).digest("base64url")) ? [{ id: device.active_subscription }] : [];
+      return !expired && !revoked && !exhausted && values.includes(createHash("sha256").update(subscriptionKey).digest("base64url")) ? [{ id: "paid", device_limit: 1 }] : [];
     }
+    if (query.startsWith("SELECT 1 FROM premium_redemptions")) return redemptions.includes("paid") ? [{}] : [];
+    if (query.startsWith("SELECT COUNT(*)")) return [{ count: full ? 1 : 0 }];
+    if (query.startsWith("INSERT INTO premium_redemptions")) { redemptions.push(query.includes("SELECT id") ? "expired-trial" : "paid"); return []; }
+    if (query.startsWith("UPDATE premium_subscriptions SET activated_at")) { subscription.activated = true; return []; }
+    if (query.startsWith("UPDATE premium_devices SET active_subscription")) { device.active_subscription = values[0]; return []; }
     if (query.startsWith("UPDATE premium_devices SET public_key")) {
       device.public_key = values[0];
       if (failAt === "update") throw new Error("update failure");
@@ -69,6 +75,7 @@ function harness({ blocked = false, replay = false, concurrent = false, platform
     if (reads === 1 && concurrent) device.public_key = "another-key";
     if (reads === 1 && concurrentPlatform) device.platform = platform === "android" ? "windows" : "android";
     const before = structuredClone(device), eventCount = events.length;
+    const previousRedemptions = [...redemptions], previousSubscription = { ...subscription };
     try {
       const result = await callback(sql);
       if (failAt === "commit") throw new Error("commit failure");
@@ -76,6 +83,8 @@ function harness({ blocked = false, replay = false, concurrent = false, platform
     } catch (error) {
       Object.assign(device, before);
       events.length = eventCount;
+      redemptions.splice(0, redemptions.length, ...previousRedemptions);
+      Object.assign(subscription, previousSubscription);
       throw error;
     } finally { release(); }
   };
@@ -91,7 +100,7 @@ function harness({ blocked = false, replay = false, concurrent = false, platform
       "x-astro-signature": corrupt ? "A".repeat(86) : signature,
     } });
   }
-  return { ...api, device, queries, revoked: revocations, events, request };
+  return { ...api, device, queries, revoked: revocations, events, request, redemptions, subscription };
 }
 
 for (const platform of ["android", "windows"]) {
@@ -175,16 +184,16 @@ test("Android reinstall can repin using its previously redeemed paid key without
   const result = await h.authenticatePremium(h.request({ pair: replacement, operation: "redeem", body }), body);
   assert.equal(result.platform, "android");
   assert.notEqual(h.device.public_key, canonical);
-  assert.equal(h.device.active_subscription, "expired-trial");
+  assert.equal(h.device.active_subscription, "paid");
   assert.equal(h.device.trial_claimed_at, "history");
   assert.equal(h.events.length, 1);
   assert.ok(!JSON.stringify(h.events).includes(subscriptionKey));
-  assert.ok(!h.queries.some(q => /^(DELETE|INSERT INTO premium_redemptions|UPDATE premium_subscriptions)/.test(q)));
+  assert.ok(!h.queries.some(q => /^DELETE/.test(q)));
   await h.authenticatePremium(h.request({ pair: replacement, operation: "account" }), "{}");
 });
 
 for (const [label, options, requestOptions, key = subscriptionKey] of [
-  ["unlinked subscription", { linked: false }, {}],
+  ["full unlinked subscription", { linked: false, full: true }, {}],
   ["expired subscription", { expired: true }, {}],
   ["revoked subscription", { revoked: true }, {}],
   ["exhausted subscription", { exhausted: true }, {}],
@@ -210,11 +219,14 @@ for (const [label, options, requestOptions, key = subscriptionKey] of [
 
 for (const failAt of ["update", "audit", "commit"]) {
   test(`reinstall key restoration rolls back on ${failAt} failure`, async () => {
-    const h = harness({ failAt });
+    const h = harness({ failAt, linked: false });
     const body = JSON.stringify({ key: subscriptionKey });
     await assert.rejects(h.authenticatePremium(h.request({ pair: replacement, operation: "redeem", body }), body), /failure/);
     assert.equal(h.device.public_key, canonical);
     assert.equal(h.device.trial_claimed_at, "history");
+    assert.equal(h.device.active_subscription, "expired-trial");
+    assert.deepEqual(h.redemptions, []);
+    assert.equal(h.subscription.activated, false);
     assert.deepEqual(h.events, []);
   });
 }
@@ -227,4 +239,25 @@ test("competing reinstall keys cannot overwrite each other after waiting for the
     h.authenticatePremium(h.request({ pair, operation: "redeem", body }), body)));
   assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
   assert.equal(h.events.length, 1);
+});
+
+test("Android reinstall accepts a fresh paid key and reserves its free slot atomically", async () => {
+  const h = harness({ linked: false });
+  const body = JSON.stringify({ key: subscriptionKey });
+  const result = await h.authenticatePremium(h.request({ pair: replacement, operation: "redeem", body }), body);
+  assert.equal(result.redeemed, true);
+  assert.equal(h.device.active_subscription, "paid");
+  assert.equal(h.device.trial_claimed_at, "history");
+  assert.deepEqual(h.redemptions, ["paid", "expired-trial"]);
+  assert.equal(h.subscription.activated, true);
+  assert.ok(h.queries.some(q => q.startsWith("INSERT INTO premium_redemptions(subscription_id, device_hash) VALUES")));
+});
+
+test("a previously linked device restores its key even when all subscription slots are occupied", async () => {
+  const h = harness({ full: true });
+  const body = JSON.stringify({ key: subscriptionKey });
+  const result = await h.authenticatePremium(h.request({ pair: replacement, operation: "redeem", body }), body);
+  assert.equal(result.redeemed, true);
+  assert.equal(h.redemptions.filter(id => id === "paid").length, 1);
+  assert.ok(!h.queries.some(q => q.startsWith("SELECT COUNT(*)")));
 });

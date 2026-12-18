@@ -10,6 +10,9 @@ export type DeviceSummary = {
   model: string;
   firstSeen: string;
   lastSeen: string;
+  directIp?: string | null;
+  country?: string | null;
+  locationAt?: string | null;
 };
 
 export type PlatformAnalytics = {
@@ -22,6 +25,7 @@ export type PlatformAnalytics = {
 };
 
 export type ClientAnalyticsReport = {
+  countries?: Array<{ country: string; devices: number }>;
   platforms: Record<string, PlatformAnalytics>;
   totalAll: number;
   active24hAll: number;
@@ -283,7 +287,13 @@ export function ActiveUsersPanel({
             <PlatformCard stats={androidStats} title="Android Clients" subtitle="Android ID + Curve25519 device keystore" badge="AND" accent="emerald" />
           </div>
 
-          {/* Devices */}
+          <section className="rounded-xl border border-zinc-900 bg-zinc-950/70 p-3">
+            <h4 className="text-sm font-semibold text-zinc-100">Top countries</h4>
+            <p className="mt-1 text-xs text-zinc-500">Unique active devices with a direct-network observation in the last 30 days. VPN exit addresses are excluded.</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {report?.countries?.length ? report.countries.map(({ country, devices }) => <span key={country} className="rounded-lg bg-white/5 px-3 py-2 text-xs text-zinc-300">{new Intl.DisplayNames(["en"], { type: "region" }).of(country) || country} <strong className="ml-2 font-mono">{devices}</strong></span>) : <p className="text-xs text-zinc-500">No direct-network country observations yet.</p>}
+            </div>
+          </section>
           <div className="space-y-2 rounded-xl border border-zinc-900 bg-zinc-950/70 p-3">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-1">
@@ -324,6 +334,7 @@ export function ActiveUsersPanel({
                       <th className="px-2 py-1.5">Platform</th>
                       <th className="px-2 py-1.5">App</th>
                       <th className="px-2 py-1.5">Hardware / OS</th>
+                      <th className="px-2 py-1.5">Last direct IP / Country</th>
                       <th className="px-2 py-1.5">First seen</th>
                       <th className="px-2 py-1.5 text-right">Last active</th>
                     </tr>
@@ -363,6 +374,10 @@ export function ActiveUsersPanel({
                           <td className="px-2 py-1.5 font-semibold text-zinc-300">v{d.appVersion}</td>
                           <td className="max-w-[200px] truncate px-2 py-1.5 font-sans text-zinc-400" title={`${d.model} ${d.osVersion}`}>
                             {d.model || d.osVersion ? `${d.model} ${d.osVersion}`.trim() : "Standard PC"}
+                          </td>
+                          <td className="px-2 py-1.5" title={d.locationAt ? `Observed ${new Date(d.locationAt).toLocaleString()}` : "Not observed outside a VPN yet"}>
+                            <span className="select-text">{d.directIp || "Unknown"}</span>
+                            <small className="block text-zinc-500">{d.country || "Unknown"}{d.locationAt ? ` · ${formatRelativeTime(d.locationAt)}` : ""}</small>
                           </td>
                           <td className="px-2 py-1.5 text-[11px] text-zinc-500">{formatRelativeTime(d.firstSeen)}</td>
                           <td className="px-2 py-1.5 text-right">

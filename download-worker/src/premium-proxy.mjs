@@ -55,6 +55,13 @@ export async function handlePremiumProxy(request, env, upstream = fetch) {
   headers.set("x-astro-proxy-ip", ip);
   headers.set("x-astro-proxy-time", time);
   headers.set("x-astro-proxy-signature", btoa(String.fromCharCode(...signature)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
+  const country = request.cf?.country;
+  if (path === "/api/client/heartbeat" && typeof country === "string" && /^[A-Z]{2}$/.test(country) && country !== "XX") {
+    const location = ["astro-direct-location-v1", time, "POST", path, ip, country].join("\n");
+    const proof = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(location)));
+    headers.set("x-astro-proxy-country", country);
+    headers.set("x-astro-location-signature", btoa(String.fromCharCode(...proof)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
+  }
   try {
     // Do not retry here: the app owns failover and creates a new signed nonce.
     const response = await upstream(ORIGIN + path, { method: "POST", headers, body, redirect: "manual" });

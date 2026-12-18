@@ -142,6 +142,9 @@ const DDL_SCRIPT = `
     last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   CREATE INDEX IF NOT EXISTS idx_client_devices_platform ON client_devices(platform);
+  ALTER TABLE client_devices ADD COLUMN IF NOT EXISTS last_direct_ip VARCHAR(45);
+  ALTER TABLE client_devices ADD COLUMN IF NOT EXISTS last_direct_country VARCHAR(2);
+  ALTER TABLE client_devices ADD COLUMN IF NOT EXISTS location_at TIMESTAMPTZ;
   CREATE INDEX IF NOT EXISTS idx_client_devices_last_seen ON client_devices(last_seen);
 `;
 
@@ -191,6 +194,9 @@ const DDL_STATEMENTS = [
     last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_client_devices_platform ON client_devices(platform)`,
+  `ALTER TABLE client_devices ADD COLUMN IF NOT EXISTS last_direct_ip VARCHAR(45)`,
+  `ALTER TABLE client_devices ADD COLUMN IF NOT EXISTS last_direct_country VARCHAR(2)`,
+  `ALTER TABLE client_devices ADD COLUMN IF NOT EXISTS location_at TIMESTAMPTZ`,
   `CREATE INDEX IF NOT EXISTS idx_client_devices_last_seen ON client_devices(last_seen)`
 ];
 
@@ -1141,21 +1147,22 @@ export type HeartbeatPayload = {
   appVersion: string;
   osVersion?: string;
   model?: string;
+  directLocation?: { ip: string; country: string };
 };
 
-export const recordClientHeartbeat = async (payload: HeartbeatPayload): Promise<void> => {
+export const recordClientHeartbeat = async (payload: HeartbeatPayload): Promise<boolean> => {
   const deviceId = (payload.deviceId || "").trim().slice(0, 128);
   const platform = (payload.platform || "").trim().toLowerCase().slice(0, 32);
   const appVersion = (payload.appVersion || "unknown").trim().slice(0, 32);
   const osVersion = (payload.osVersion || "").trim().slice(0, 64);
   const model = (payload.model || "").trim().slice(0, 64);
 
-  if (!deviceId || !platform) return;
+  if (!deviceId || !platform) return false;
 
   const now = Date.now();
   const cached = heartbeatDebounce.get(deviceId);
-  if (cached && now - cached.timestamp < 15 * 60 * 1000 && cached.appVersion === appVersion) {
-    return;
+  if (!payload.directLocation && cached && now - cached.timestamp < 15 * 60 * 1000 && cached.appVersion === appVersion) {
+    return true;
   }
 
   heartbeatDebounce.set(deviceId, { timestamp: now, appVersion });
@@ -1169,20 +1176,26 @@ export const recordClientHeartbeat = async (payload: HeartbeatPayload): Promise<
 
   try {
     await queryDeviceWrite`
-      INSERT INTO client_devices (device_id, platform, app_version, os_version, model, first_seen, last_seen)
-      VALUES (${deviceId}, ${platform}, ${appVersion}, ${osVersion}, ${model}, NOW(), NOW())
+      INSERT INTO client_devices (device_id, platform, app_version, os_version, model, first_seen, last_seen, last_direct_ip, last_direct_country, location_at)
+      VALUES (${deviceId}, ${platform}, ${appVersion}, ${osVersion}, ${model}, NOW(), NOW(), ${payload.directLocation?.ip ?? null}, ${payload.directLocation?.country ?? null}, ${payload.directLocation ? new Date(now).toISOString() : null}::timestamptz)
       ON CONFLICT (device_id) DO UPDATE SET
         platform = EXCLUDED.platform,
         app_version = EXCLUDED.app_version,
         os_version = CASE WHEN EXCLUDED.os_version <> '' THEN EXCLUDED.os_version ELSE client_devices.os_version END,
         model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE client_devices.model END,
+        last_direct_ip = COALESCE(EXCLUDED.last_direct_ip, client_devices.last_direct_ip),
+        last_direct_country = COALESCE(EXCLUDED.last_direct_country, client_devices.last_direct_country),
+        location_at = COALESCE(EXCLUDED.location_at, client_devices.location_at),
         last_seen = NOW()
       WHERE client_devices.last_seen < NOW() - INTERVAL '15 minutes'
-         OR client_devices.app_version <> EXCLUDED.app_version;
+         OR client_devices.app_version <> EXCLUDED.app_version
+         OR EXCLUDED.location_at IS NOT NULL;
     `;
+    return true;
   } catch (err) {
     heartbeatDebounce.delete(deviceId);
     console.warn("[Heartbeat] Skipped non-critical write:", err instanceof Error ? err.message : String(err));
+    return false;
   }
 };
 
@@ -1203,9 +1216,13 @@ export type DeviceSummary = {
   model: string;
   firstSeen: string;
   lastSeen: string;
+  directIp: string | null;
+  country: string | null;
+  locationAt: string | null;
 };
 
 export type ClientAnalyticsReport = {
+  countries: Array<{ country: string; devices: number }>;
   platforms: Record<string, PlatformAnalytics>;
   totalAll: number;
   active24hAll: number;
@@ -1247,10 +1264,13 @@ export const getClientAnalytics = async (options: ClientAnalyticsOptions = {}): 
     model: string;
     first_seen: Date | string;
     last_seen: Date | string;
+    last_direct_ip: string | null;
+    last_direct_country: string | null;
+    location_at: Date | string | null;
   };
 
   // Independent queries run concurrently instead of back to back.
-  const [platformRows, versionRows, deviceRows, matchRows] = await Promise.all([
+  const [platformRows, versionRows, deviceRows, matchRows, countryRows] = await Promise.all([
     queryDeviceRead`
       SELECT
         platform,
@@ -1271,7 +1291,7 @@ export const getClientAnalytics = async (options: ClientAnalyticsOptions = {}): 
     options.summaryOnly
       ? Promise.resolve([] as DeviceRow[])
       : (queryDeviceRead`
-          SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen
+          SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen, last_direct_ip, last_direct_country, location_at
           FROM client_devices
           WHERE (${platform}::text IS NULL OR LOWER(platform) = ${platform}::text)
             AND (${pattern}::text IS NULL
@@ -1294,6 +1314,13 @@ export const getClientAnalytics = async (options: ClientAnalyticsOptions = {}): 
               OR os_version ILIKE ${pattern}::text
               OR app_version ILIKE ${pattern}::text);
         ` as Promise<Array<{ count: number }>>),
+    options.summaryOnly ? Promise.resolve([]) : queryDeviceRead<{ country: string; devices: number }>`
+      SELECT last_direct_country AS country, COUNT(*)::int AS devices FROM client_devices
+      WHERE last_seen >= NOW() - INTERVAL '30 days' AND location_at >= NOW() - INTERVAL '30 days'
+        AND last_direct_country IS NOT NULL
+        AND (${platform}::text IS NULL OR LOWER(platform) = ${platform}::text)
+      GROUP BY last_direct_country ORDER BY devices DESC, country LIMIT 10;
+    `,
   ]);
 
   const platforms: Record<string, PlatformAnalytics> = {};
@@ -1329,10 +1356,14 @@ export const getClientAnalytics = async (options: ClientAnalyticsOptions = {}): 
     model: r.model || "",
     firstSeen: formatIsoDate(r.first_seen),
     lastSeen: formatIsoDate(r.last_seen),
+    directIp: r.last_direct_ip || null,
+    country: r.last_direct_country || null,
+    locationAt: r.location_at ? formatIsoDate(r.location_at) : null,
   }));
 
   return {
     platforms,
+    countries: countryRows,
     totalAll,
     active24hAll,
     recentDevices,
@@ -1612,11 +1643,14 @@ export const syncDatabases = async (
       model: string;
       first_seen: string;
       last_seen: string;
+      last_direct_ip: string | null;
+      last_direct_country: string | null;
+      location_at: string | null;
     };
 
     const upsertDeviceChunk = async (tgt: DbProvider, chunk: RawDeviceRow[]) => {
       await executeSql(tgt)`
-        INSERT INTO client_devices (device_id, platform, app_version, os_version, model, first_seen, last_seen)
+        INSERT INTO client_devices (device_id, platform, app_version, os_version, model, first_seen, last_seen, last_direct_ip, last_direct_country, location_at)
         SELECT
           device_id,
           platform,
@@ -1624,7 +1658,10 @@ export const syncDatabases = async (
           os_version,
           model,
           first_seen::timestamptz,
-          last_seen::timestamptz
+          last_seen::timestamptz,
+          last_direct_ip,
+          last_direct_country,
+          location_at::timestamptz
         FROM jsonb_to_recordset(${JSON.stringify(chunk)}::jsonb) AS x(
           device_id text,
           platform text,
@@ -1632,7 +1669,10 @@ export const syncDatabases = async (
           os_version text,
           model text,
           first_seen text,
-          last_seen text
+          last_seen text,
+          last_direct_ip text,
+          last_direct_country text,
+          location_at text
         )
         ON CONFLICT (device_id) DO UPDATE SET
           platform = EXCLUDED.platform,
@@ -1640,16 +1680,19 @@ export const syncDatabases = async (
           os_version = CASE WHEN EXCLUDED.os_version <> '' THEN EXCLUDED.os_version ELSE client_devices.os_version END,
           model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE client_devices.model END,
           first_seen = LEAST(client_devices.first_seen, EXCLUDED.first_seen),
+          last_direct_ip = CASE WHEN EXCLUDED.location_at > COALESCE(client_devices.location_at, '-infinity'::timestamptz) THEN EXCLUDED.last_direct_ip ELSE client_devices.last_direct_ip END,
+          last_direct_country = CASE WHEN EXCLUDED.location_at > COALESCE(client_devices.location_at, '-infinity'::timestamptz) THEN EXCLUDED.last_direct_country ELSE client_devices.last_direct_country END,
+          location_at = GREATEST(client_devices.location_at, EXCLUDED.location_at),
           last_seen = GREATEST(client_devices.last_seen, EXCLUDED.last_seen);
       `;
     };
 
     if (strategy === "two-way-merge") {
       const supaDevices = await executeSql<RawDeviceRow>("supabase")`
-        SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen FROM client_devices;
+        SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen, last_direct_ip, last_direct_country, location_at FROM client_devices;
       `;
       const neonDevices = await executeSql<RawDeviceRow>("neon")`
-        SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen FROM client_devices;
+        SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen, last_direct_ip, last_direct_country, location_at FROM client_devices;
       `;
 
       const mergedMap = new Map<string, RawDeviceRow>();
@@ -1662,6 +1705,11 @@ export const syncDatabases = async (
           const t2 = new Date(d.first_seen).getTime();
           const l1 = new Date(existing.last_seen).getTime();
           const l2 = new Date(d.last_seen).getTime();
+          if (d.location_at && (!existing.location_at || new Date(d.location_at).getTime() > new Date(existing.location_at).getTime())) {
+            existing.location_at = d.location_at;
+            existing.last_direct_ip = d.last_direct_ip;
+            existing.last_direct_country = d.last_direct_country;
+          }
 
           existing.first_seen = (isNaN(t1) || t2 < t1) ? d.first_seen : existing.first_seen;
           if (isNaN(l1) || l2 >= l1) {
@@ -1688,7 +1736,7 @@ export const syncDatabases = async (
       const dstProvider: DbProvider = strategy === "supabase-to-neon" ? "neon" : "supabase";
 
       const devices = await executeSql<RawDeviceRow>(srcProvider)`
-        SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen FROM client_devices;
+        SELECT device_id, platform, app_version, os_version, model, first_seen, last_seen, last_direct_ip, last_direct_country, location_at FROM client_devices;
       `;
 
       const CHUNK = 500;

@@ -32,6 +32,7 @@ export async function GET(request: NextRequest) {
         totalAll: 0,
         active24hAll: 0,
         recentDevices: [],
+        countries: [],
         deviceMatches: 0,
         updatedAt: new Date().toISOString(),
         warning: err instanceof Error ? err.message : "Database unavailable",
